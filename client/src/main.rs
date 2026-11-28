@@ -9,11 +9,9 @@ use prost::Message;
 use std::net::ToSocketAddrs;
 use std::process;
 use std::sync::Mutex;
-use std::thread;
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::time;
-use std::thread::sleep;
+use tokio::time::{self, MissedTickBehavior};
 
 use stat_common::server_status::{IpInfo, StatRequest, SysInfo};
 type GenericError = Box<dyn std::error::Error + Send + Sync>;
@@ -217,42 +215,34 @@ fn sample_all(args: &Args, stat_base: &StatRequest) -> StatRequest {
     stat_rt
 }
 
-fn http_report(args: &Args, stat_base: &mut StatRequest) -> Result<()> {
-    let mut domain = args.addr.split('/').collect::<Vec<&str>>()[2].to_owned();
-    if !domain.contains(':') {
-        if args.addr.contains("https") {
-            domain = format!("{domain}:443");
-        } else {
-            domain = format!("{domain}:80");
-        }
-    }
-    let mut retries = 0;
-    let max_retries = 10; // Indicates a maximum of 1024s delay = 17 minutes
-    let tcp_addr = loop {
-        match domain.to_socket_addrs() {
-            Ok(mut addrs) => break addrs.next().unwrap(),
-            Err(e) => {
-                if retries >= max_retries {
-                    return Err(Box::new(e)); // Return the error if retries are exhausted
-                }
-                retries += 1;
-                let delay = Duration::from_secs(2u64.pow(retries)); // Exponential backoff
-                eprintln!("Name resolution failed, retrying in {delay:?}...");
-                sleep(delay);
-            }
-        }
-    };
-    let (ipv4, ipv6) = (tcp_addr.is_ipv4(), tcp_addr.is_ipv6());
-    if ipv4 {
-        stat_base.online4 = ipv4;
-    }
-    if ipv6 {
-        stat_base.online6 = ipv6;
-    }
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const HTTP_TCP_KEEPALIVE: Duration = Duration::from_secs(15);
+const HTTP_TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+const HTTP_TCP_KEEPALIVE_RETRIES: u32 = 3;
+const MAX_CONSECUTIVE_FAILURES: u32 = 3;
 
+fn extract_socket_addr_str(addr: &str) -> Result<String> {
+    let parsed = url::Url::parse(addr)?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("invalid URL: missing host"))?;
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| anyhow::anyhow!("invalid URL: missing port"))?;
+    Ok(format!("{host}:{port}"))
+}
+
+fn build_http_client(args: &Args) -> Result<reqwest::Client> {
     let mut http_client_builder = reqwest::Client::builder()
         .pool_max_idle_per_host(1)
-        .connect_timeout(Duration::from_secs(5))
+        .pool_idle_timeout(HTTP_POOL_IDLE_TIMEOUT)
+        .tcp_keepalive(HTTP_TCP_KEEPALIVE)
+        .tcp_keepalive_interval(HTTP_TCP_KEEPALIVE_INTERVAL)
+        .tcp_keepalive_retries(HTTP_TCP_KEEPALIVE_RETRIES)
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .timeout(HTTP_REQUEST_TIMEOUT)
         .user_agent(format!("{}/{}", env!("CARGO_BIN_NAME"), env!("CARGO_PKG_VERSION")));
 
     if !args.proxy.is_empty() {
@@ -264,60 +254,116 @@ fn http_report(args: &Args, stat_base: &mut StatRequest) -> Result<()> {
         http_client_builder = http_client_builder.proxy(proxy);
     }
 
-    let http_client = http_client_builder.build()?;
+    Ok(http_client_builder.build()?)
+}
+
+async fn http_report(args: &Args, stat_base: &mut StatRequest) -> Result<()> {
+    let domain = extract_socket_addr_str(&args.addr)?;
+    let mut retries = 0;
+    let max_retries = 10; // Indicates a maximum of 1024s delay = 17 minutes
+    let tcp_addr = loop {
+        match domain.to_socket_addrs() {
+            Ok(mut addrs) => {
+                if let Some(addr) = addrs.next() {
+                    break addr;
+                }
+                if retries >= max_retries {
+                    return Err(anyhow::anyhow!("no socket addresses resolved for {domain}").into());
+                }
+                retries += 1;
+                let delay = Duration::from_secs(2u64.pow(retries).min(60));
+                eprintln!("Name resolution returned empty, retrying in {delay:?}...");
+                time::sleep(delay).await;
+            }
+            Err(e) => {
+                if retries >= max_retries {
+                    return Err(Box::new(e)); // Return the error if retries are exhausted
+                }
+                retries += 1;
+                let delay = Duration::from_secs(2u64.pow(retries).min(60)); // Capped exponential backoff
+                eprintln!("Name resolution failed, retrying in {delay:?}...");
+                time::sleep(delay).await;
+            }
+        }
+    };
+    let (ipv4, ipv6) = (tcp_addr.is_ipv4(), tcp_addr.is_ipv6());
+    if ipv4 {
+        stat_base.online4 = ipv4;
+    }
+    if ipv6 {
+        stat_base.online6 = ipv6;
+    }
+
+    let mut http_client = build_http_client(args)?;
+    let mut consecutive_failures: u32 = 0;
+    let mut interval = time::interval(Duration::from_secs(args.report_interval.max(1)));
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    let (auth_user, ssr_auth) = if args.gid.is_empty() {
+        (args.user.as_str(), "single")
+    } else {
+        (args.gid.as_str(), "group")
+    };
+
     loop {
+        interval.tick().await;
+
         let stat_rt = sample_all(args, stat_base);
 
-        let body_data: Option<Vec<u8>>;
-        let mut content_type = "application/octet-stream";
-        if args.json {
+        let (body_data, content_type) = if args.json {
             let data = serde_json::to_string(&stat_rt)?;
             trace!("json_str => {:?}", serde_json::to_string(&data)?);
-            body_data = Some(data.into());
-            content_type = "application/json";
+            (data.into_bytes(), "application/json")
         } else {
-            let buf = stat_rt.encode_to_vec();
-            body_data = Some(buf);
-            // content_type = "application/octet-stream";
-        }
-        // byte 581, json str 1281
-        // dbg!(&body_data.as_ref().unwrap().len());
+            (stat_rt.encode_to_vec(), "application/octet-stream")
+        };
 
-        let client = http_client.clone();
-        let url = args.addr.clone();
-        let auth_pass = args.pass.clone();
-        let auth_user: String;
-        let ssr_auth: &str;
-        if args.gid.is_empty() {
-            auth_user = args.user.clone();
-            ssr_auth = "single";
-        } else {
-            auth_user = args.gid.clone();
-            ssr_auth = "group";
-        }
-
-        // http
-        tokio::spawn(async move {
-            match client
-                .post(&url)
-                .basic_auth(auth_user, Some(auth_pass))
-                .timeout(Duration::from_secs(3))
-                .header(header::CONTENT_TYPE.as_str(), content_type)
-                .header("ssr-auth", ssr_auth)
-                .body(body_data.unwrap())
-                .send()
-                .await
-            {
-                Ok(resp) => {
-                    info!("report resp => {resp:?}");
-                }
-                Err(err) => {
-                    error!("report error => {err:?}");
+        let mut report_ok = false;
+        match http_client
+            .post(&args.addr)
+            .basic_auth(auth_user, Some(&args.pass))
+            .timeout(HTTP_REQUEST_TIMEOUT)
+            .header(header::CONTENT_TYPE.as_str(), content_type)
+            .header("ssr-auth", ssr_auth)
+            .body(body_data)
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                // Drain response body so hyper can cleanly reuse or close the connection.
+                let _ = resp.bytes().await;
+                if status.is_success() {
+                    info!("report resp => {status}");
+                    report_ok = true;
+                } else {
+                    error!("report http status => {status}");
                 }
             }
-        });
+            Err(err) => {
+                error!("report error => {err:?}");
+            }
+        }
 
-        thread::sleep(Duration::from_secs(args.report_interval));
+        if report_ok {
+            consecutive_failures = 0;
+        } else {
+            consecutive_failures = consecutive_failures.saturating_add(1);
+            if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                warn!(
+                    "rebuilding http client after {consecutive_failures} consecutive report failures"
+                );
+                match build_http_client(args) {
+                    Ok(new_client) => {
+                        http_client = new_client;
+                        consecutive_failures = 0;
+                    }
+                    Err(err) => {
+                        error!("failed to rebuild http client => {err:?}");
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -439,14 +485,42 @@ async fn main() -> Result<()> {
     // dbg!(&stat_base);
 
     if args.addr.starts_with("http") {
-        let result = http_report(&args, &mut stat_base);
-        dbg!(&result);
+        http_report(&args, &mut stat_base).await?;
     } else if args.addr.starts_with("grpc") {
-        let result = { grpc::report(&args, &mut stat_base).await };
-        dbg!(&result);
+        grpc::report(&args, &mut stat_base).await?;
     } else {
-        eprint!("invalid addr scheme!");
+        eprintln!("invalid addr scheme!");
+        process::exit(1);
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_socket_addr_str;
+
+    #[test]
+    fn test_extract_socket_addr_str() {
+        assert_eq!(
+            extract_socket_addr_str("http://127.0.0.1:8080/report").unwrap(),
+            "127.0.0.1:8080"
+        );
+        assert_eq!(
+            extract_socket_addr_str("https://status.example.com/report").unwrap(),
+            "status.example.com:443"
+        );
+        assert_eq!(
+            extract_socket_addr_str("http://status.example.com/report").unwrap(),
+            "status.example.com:80"
+        );
+        assert_eq!(
+            extract_socket_addr_str("https://[2001:db8::1]/report").unwrap(),
+            "[2001:db8::1]:443"
+        );
+        assert_eq!(
+            extract_socket_addr_str("http://[::1]:8080/report").unwrap(),
+            "[::1]:8080"
+        );
+    }
 }

@@ -182,17 +182,37 @@ async fn main() -> Result<(), anyhow::Error> {
         process::exit(1);
     }
 
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    });
+
     // serv grpc
-    tokio::spawn(async move { grpc::serv_grpc(cfg).await });
+    let mut grpc_shutdown_rx = shutdown_rx.clone();
+    let grpc_handle = tokio::spawn(async move {
+        if let Err(err) = grpc::serv_grpc(cfg, async move {
+            let _ = grpc_shutdown_rx.changed().await;
+        })
+        .await
+        {
+            error!("grpc server error => {err:?}");
+        }
+    });
 
     let http_addr = cfg.http_addr.clone();
     eprintln!("🚀 listening on http://{http_addr}");
 
+    let mut http_shutdown_rx = shutdown_rx;
     let listener = TcpListener::bind(&http_addr).await.unwrap();
     axum::serve(listener, create_app_router())
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            let _ = http_shutdown_rx.changed().await;
+        })
         .await
         .unwrap();
+
+    let _ = grpc_handle.await;
 
     Ok(())
 }

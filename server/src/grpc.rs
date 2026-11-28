@@ -1,6 +1,8 @@
 // #![allow(unused)]
 use anyhow::Result;
+use std::future::Future;
 use std::str::FromStr;
+use std::time::Duration;
 use tonic::{
     transport::{Certificate, Identity, Server, ServerTlsConfig},
     Request, Response, Status,
@@ -69,10 +71,18 @@ fn check_auth(req: Request<()>) -> Result<Request<()>, Status> {
     }
 }
 
-pub async fn serv_grpc(cfg: &Config) -> anyhow::Result<()> {
+pub async fn serv_grpc<F>(cfg: &Config, shutdown: F) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let sock_addr = cfg.grpc_addr.parse().unwrap();
     let sss = ServerStatusSrv::default();
     let svc = ServerStatusServer::with_interceptor(sss, check_auth);
+
+    let builder = Server::builder()
+        .tcp_keepalive(Some(Duration::from_secs(15)))
+        .http2_keepalive_interval(Some(Duration::from_secs(15)))
+        .http2_keepalive_timeout(Some(Duration::from_secs(5)));
 
     if cfg.grpc_tls > 0 {
         let mut proto = " + TLS";
@@ -89,18 +99,18 @@ pub async fn serv_grpc(cfg: &Config) -> anyhow::Result<()> {
         }
 
         eprintln!("🚀 listening on grpc://{sock_addr}{proto}");
-        Server::builder()
+        builder
             .tls_config(tls)?
             .add_service(svc)
-            .serve(sock_addr)
+            .serve_with_shutdown(sock_addr, shutdown)
             .await
             .map_err(anyhow::Error::new)
     } else {
         eprintln!("🚀 listening on grpc://{sock_addr}");
-        Server::builder()
+        builder
             .accept_http1(true)
             .add_service(svc)
-            .serve(sock_addr)
+            .serve_with_shutdown(sock_addr, shutdown)
             .await
             .map_err(anyhow::Error::new)
     }
