@@ -326,11 +326,13 @@ RUST_BACKTRACE=1 RUST_LOG=trace ./stat_server -c config.toml
 # 根据配置发送测试消息，验证通知是否生效
 ./stat_server -c config.toml --notify-test
 
-# 🐳 docker 方式
-wget --no-check-certificate -qO docker-compose.yml 'https://raw.githubusercontent.com/zdz/ServerStatus-Rust/master/docker-compose.yml'
-wget --no-check-certificate -qO config.toml 'https://raw.githubusercontent.com/zdz/ServerStatus-Rust/master/config.toml'
+# 🐳 docker 方式（镜像 ghcr.io/lwshen/stat_server，支持 amd64 / arm64）
+wget --no-check-certificate -qO docker-compose.yml 'https://raw.githubusercontent.com/lwshen/ServerStatus-Rust/master/docker-compose.yml'
+wget --no-check-certificate -qO config.toml 'https://raw.githubusercontent.com/lwshen/ServerStatus-Rust/master/config.toml'
 touch stats.json
-docker-compose up -d
+docker compose up -d
+# 升级
+docker compose pull && docker compose up -d
 ```
 
 ## 4. 客户端说明

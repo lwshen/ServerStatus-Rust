@@ -1,5 +1,3 @@
-version: "3"
-
 services:
   stat_server:
     image: ghcr.io/lwshen/stat_server:latest
