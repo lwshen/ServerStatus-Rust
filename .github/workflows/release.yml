@@ -24,7 +24,7 @@ jobs:
           - target: "x86_64-apple-darwin"
     steps:
       - uses: actions/checkout@v4
-      
+
       - name: Install Protoc
         run: brew install protobuf
 
@@ -78,11 +78,14 @@ jobs:
       image: docker://ghcr.io/rust-cross/rust-musl-cross:${{ matrix.platform.target }}
     steps:
       - uses: actions/checkout@v4
-      
+
       - name: Install Protoc & Utils
         run: |
           apt-get update -y -qq
           apt-get install -y -qq protobuf-compiler zip git llvm
+
+      - name: Clean preinstalled stripped toolchain
+        run: rm -rf "${RUSTUP_HOME:-/root/.rustup}/toolchains/"*
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
