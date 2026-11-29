@@ -178,10 +178,7 @@ impl Args {
     #[must_use] 
     pub fn skip_iface(&self, name: &str) -> bool {
         if !self.iface.is_empty() {
-            if self.iface.iter().any(|fa| name.eq(fa)) {
-                return false;
-            }
-            return true;
+            return !self.iface.iter().any(|fa| name.eq(fa));
         }
         if self.exclude_iface.iter().any(|sk| name.contains(sk)) {
             return true;
