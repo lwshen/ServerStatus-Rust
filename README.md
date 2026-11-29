@@ -29,12 +29,13 @@
 <img width="1317" alt="image" src="https://user-images.githubusercontent.com/152173/206825541-6eaeb856-0c03-479a-b07e-006b60b41c02.png">
 <img width="1436" alt="image" src="https://user-images.githubusercontent.com/152173/165958225-25fc8fda-5798-42f8-bac5-72d778c0bab5.png">
 
+
+
 <h2>Table of Contents</h2>
 
 - [1. 介绍](#1-介绍)
   - [🍀 主题](#-主题)
 - [2. 安装部署](#2-安装部署)
-  - [从本仓库 Release 安装与更新](#从本仓库-release-安装与更新)
   - [2.1 快速体验](#21-快速体验)
   - [2.2 快速部署](#22-快速部署)
   - [2.3 服务管理脚本](#23-服务管理脚本)
@@ -52,8 +53,7 @@
 - [8. 最后](#8-最后)
 
 ## 1. 介绍
-
-`ServerStatus` 威力加强版，保持轻量和简单部署，增加以下主要特性：
+  `ServerStatus` 威力加强版，保持轻量和简单部署，增加以下主要特性：
 
 - 使用 `rust` 完全重写 `server`、`client`，单个执行文件部署
 - 多系统支持 `Linux`、`MacOS`、`Windows`、`Android`、`Raspberry Pi`
@@ -64,7 +64,7 @@
 - 支持 `vnstat` 统计月流量，重启不丢流量数据
 - 支持 `railway` 快速部署
 - 支持 `systemd` 开机自启
-- 其它功能，如 🗺️ 见 [wiki](https://github.com/zdz/ServerStatus-Rust/wiki)
+- 其它功能，如 🗺️  见 [wiki](https://github.com/zdz/ServerStatus-Rust/wiki)
 
 演示：[ssr.rs](https://ssr.rs) | [cn dns](https://ck.ssr.rs)
 |
@@ -92,7 +92,7 @@
 支持快速部署一键命令生成
 
 | <img width="1269" alt="image" src="https://github.com/zdz/ServerStatus-Rust/assets/152173/33eb8685-b0ed-4548-92af-8cfdded7d011"> | <img width="596" alt="image" src="https://github.com/zdz/ServerStatus-Rust/assets/152173/15e9c405-6491-4f41-ad0e-68aae96d709c"> |
-| -------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+|-|-|
 
 [演示：Demo](https://status.jingbh.cloud)
 
@@ -137,6 +137,7 @@ ServerStatus-nezha 主题由 [@snowie2000](https://github.com/snowie2000) 修改
 
 </details>
 
+
 <details>
   <summary>v1.5.7 版本主题</summary>
 
@@ -147,112 +148,7 @@ ServerStatus-nezha 主题由 [@snowie2000](https://github.com/snowie2000) 修改
 
 ## 2. 安装部署
 
-### 从本仓库 Release 安装与更新
-
-本仓库的 [GitHub Releases](https://github.com/lwshen/ServerStatus-Rust/releases) 提供 Linux (`x86_64` / `aarch64` musl)、macOS、Windows 等预编译压缩包 `ServerStatus-<target>.zip`。
-
-> **注意**：Linux 压缩包内包含 `target/<target>/release/` 嵌套路径，解压时请使用 `unzip -j` 直接提取二进制文件；更新已有服务时请只提取对应二进制，避免覆盖已有 `config.toml`。
-
-#### 更新已有客户端
-
-默认示例路径为 `/opt/ServerStatus/client/stat_client`（如安装在 `/opt/ServerStatus/stat_client`，按需去掉 `/client`）：
-
-```bash
-ARCH=$(uname -m)
-case "$ARCH" in
-  x86_64)        TARGET="x86_64-unknown-linux-musl" ;;
-  aarch64|arm64) TARGET="aarch64-unknown-linux-musl" ;;
-  *) echo "Unsupported arch: $ARCH" && exit 1 ;;
-esac
-
-TMP=$(mktemp -d)
-curl -fL "https://github.com/lwshen/ServerStatus-Rust/releases/latest/download/ServerStatus-${TARGET}.zip" -o "$TMP/ssr.zip"
-unzip -j -o "$TMP/ssr.zip" "*/stat_client" -d "$TMP"
-chmod +x "$TMP/stat_client"
-
-systemctl stop stat_client
-install -m 755 "$TMP/stat_client" /opt/ServerStatus/client/stat_client
-rm -rf "$TMP"
-
-systemctl start stat_client
-/opt/ServerStatus/client/stat_client -V
-systemctl status stat_client --no-pager
-```
-
-#### 更新已有服务端
-
-默认示例路径为 `/opt/ServerStatus/stat_server`（按你实际 `stat_server.service` 中的 `ExecStart` 路径调整）：
-
-```bash
-ARCH=$(uname -m)
-case "$ARCH" in
-  x86_64)        TARGET="x86_64-unknown-linux-musl" ;;
-  aarch64|arm64) TARGET="aarch64-unknown-linux-musl" ;;
-  *) echo "Unsupported arch: $ARCH" && exit 1 ;;
-esac
-
-TMP=$(mktemp -d)
-curl -fL "https://github.com/lwshen/ServerStatus-Rust/releases/latest/download/ServerStatus-${TARGET}.zip" -o "$TMP/ssr.zip"
-unzip -j -o "$TMP/ssr.zip" "*/stat_server" -d "$TMP"
-chmod +x "$TMP/stat_server"
-
-systemctl stop stat_server
-install -m 755 "$TMP/stat_server" /opt/ServerStatus/stat_server
-rm -rf "$TMP"
-
-systemctl start stat_server
-/opt/ServerStatus/stat_server -V
-systemctl status stat_server --no-pager
-```
-
-#### 全新安装客户端（systemd）
-
-```bash
-mkdir -p /opt/ServerStatus/client
-ARCH=$(uname -m)
-case "$ARCH" in
-  x86_64)        TARGET="x86_64-unknown-linux-musl" ;;
-  aarch64|arm64) TARGET="aarch64-unknown-linux-musl" ;;
-  *) echo "Unsupported arch: $ARCH" && exit 1 ;;
-esac
-
-TMP=$(mktemp -d)
-curl -fL "https://github.com/lwshen/ServerStatus-Rust/releases/latest/download/ServerStatus-${TARGET}.zip" -o "$TMP/ssr.zip"
-unzip -j -o "$TMP/ssr.zip" "*/stat_client" -d /opt/ServerStatus/client
-chmod +x /opt/ServerStatus/client/stat_client
-rm -rf "$TMP"
-
-cat > /etc/systemd/system/stat_client.service <<'EOF'
-[Unit]
-Description=ServerStatus-Rust Client
-After=network.target
-
-[Service]
-User=root
-Group=root
-Environment="RUST_BACKTRACE=1"
-WorkingDirectory=/opt/ServerStatus/client
-ExecStart=/opt/ServerStatus/client/stat_client -a "https://<你的域名>/report" -u <节点名> -p <密码>
-ExecReload=/bin/kill -HUP $MAINPID
-Restart=on-failure
-RestartSec=3
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-systemctl daemon-reload
-systemctl enable --now stat_client
-systemctl status stat_client --no-pager
-```
-
-> **提示**：
->
-> - 如需指定固定版本而非最新版，可将下载链接中的 `releases/latest/download` 替换为 `releases/download/v1.8.2`。
-> - 低配 VPS 如不需要统计 tcp/udp/进程数/线程数，可在 `ExecStart` 追加 `--disable-tupd` 以显著降低 CPU 占用。
-
 ### 2.1 快速体验
-
 ```bash
 # for CentOS/Debian/Ubuntu x86_64
 mkdir -p /opt/ServerStatus && cd /opt/ServerStatus
@@ -273,7 +169,7 @@ bash -ex one-touch.sh
   <summary>服务管理脚本说明</summary>
 
 由 [@Colsro](https://github.com/Colsro) &
-[@Yooona-Lim](https://github.com/Yooona-Lim) 贡献
+[@Yooona-Lim](https://github.com/Yooona-Lim)  贡献
 
 ```bash
 # 下载脚本
@@ -342,7 +238,6 @@ help:
 ## 3. 服务端说明
 
 ### 3.1 配置文件 `config.toml`
-
 ```toml
 # 侦听地址, ipv6 使用 [::]:9394
 grpc_addr = "0.0.0.0:9394"
@@ -414,7 +309,6 @@ custom_tpl = """
 ```
 
 ### 3.2 服务端运行
-
 ```bash
 # systemd 方式， 参照 scripts/one-touch.sh 脚本 (推荐)
 
@@ -443,21 +337,20 @@ docker-compose up -d
 <details>
   <summary>系统版本&架构</summary>
 
-| OS             | Release                        |
-| -------------- | ------------------------------ |
-| Linux x86_64   | x86_64-unknown-linux-musl      |
-| Linux arm64    | aarch64-unknown-linux-musl     |
-| MacOS x86_64   | x86_64-apple-darwin            |
-| MacOS arm64    | aarch64-apple-darwin           |
-| Windows x86_64 | x86_64-pc-windows-msvc         |
+|  OS            | Release  |
+|  ----          | ----     |
+| Linux x86_64   | x86_64-unknown-linux-musl |
+| Linux arm64    | aarch64-unknown-linux-musl |
+| MacOS x86_64   | x86_64-apple-darwin |
+| MacOS arm64    | aarch64-apple-darwin |
+| Windows x86_64 | x86_64-pc-windows-msvc |
 | Raspberry Pi   | armv7-unknown-linux-musleabihf |
-| Android 64bit  | aarch64-linux-android          |
-| Android 32bit  | armv7-linux-androideabi        |
+| Android 64bit  | aarch64-linux-android |
+| Android 32bit  | armv7-linux-androideabi |
 
 </details>
 
 ### 4.1 Rust 版 Client
-
 ```bash
 # 公网环境建议 headscale/nebula 组网或走 https, 使用 nginx 对 server 套 ssl 和自定义 location /report
 # alpine linux 需要安装相关命令 apk add procps iproute2 coreutils
@@ -549,11 +442,9 @@ pip install psutil requests py-cpuinfo
 python3 stat_client.py -h
 python3 stat_client.py -a "http://127.0.0.1:8080/report" -u h1 -p p1
 ```
-
 </details>
 
 ## 5. 开启 `vnstat` 支持
-
 [vnstat](https://zh.wikipedia.org/wiki/VnStat) 是Linux下一个流量统计工具，开启 `vnstat` 后，`server` 完全依赖客户机的 `vnstat` 数据来显示月流量和总流量，优点是重启不丢流量数据。
 
 <details>
@@ -586,7 +477,6 @@ vnstat --json m
 # 或
 python3 stat_client.py -a "http://127.0.0.1:8080/report" -u h1 -p p1 -n
 ```
-
 </details>
 
 ## 6. FAQ
@@ -622,7 +512,6 @@ server {
   }
 }
 ```
-
 </details>
 
 <details>
@@ -641,7 +530,6 @@ cd ServerStatus-Rust
 cargo build --release
 # 编译好的文件目录 target/release
 ```
-
 </details>
 
 <details>
@@ -658,19 +546,17 @@ OPTIONS:
     --ct <CT_ADDR>    China Telecom probe addr [default: ct.tz.cloudcpp.com:80]
     --cu <CU_ADDR>    China Unicom probe addr [default: cu.tz.cloudcpp.com:80]
 ```
-
 </details>
 
 <details>
   <summary>关于这个轮子</summary>
 
-之前一直在使用 `Prometheus` + `Grafana` + `Alertmanager` + `node_exporter` 做VPS监控，这也是业界比较成熟的监控方案，用过一段时间后，发现非生产环境，很多监控指标都用不上，运维成本有点大。
-而 `ServerStatus` 很好，足够简单和轻量，一眼可以看尽所有小机机，只是 `c++` 版本很久没迭代过，自己的一些需求在原版上不是很好修改，如自带 `tcp` 上报对跨区机器不是很友好，也不方便对上报的链路做优化 等等。这是学习 `Rust` 练手的小项目，所以不会增加复杂功能，保持小而美，简单部署，配合 [Uptime Kuma](https://github.com/louislam/uptime-kuma) 基本上可以满足个人大部分监控需求。
+  之前一直在使用 `Prometheus` + `Grafana` + `Alertmanager` + `node_exporter` 做VPS监控，这也是业界比较成熟的监控方案，用过一段时间后，发现非生产环境，很多监控指标都用不上，运维成本有点大。
+  而 `ServerStatus` 很好，足够简单和轻量，一眼可以看尽所有小机机，只是 `c++` 版本很久没迭代过，自己的一些需求在原版上不是很好修改，如自带 `tcp` 上报对跨区机器不是很友好，也不方便对上报的链路做优化 等等。这是学习 `Rust` 练手的小项目，所以不会增加复杂功能，保持小而美，简单部署，配合 [Uptime Kuma](https://github.com/louislam/uptime-kuma) 基本上可以满足个人大部分监控需求。
 
 </details>
 
 ## 7. 相关项目
-
 - https://github.com/BotoX/ServerStatus
 - https://github.com/cppla/ServerStatus
 - https://github.com/mojeda/ServerStatus
@@ -680,3 +566,4 @@ OPTIONS:
 ## 8. 最后
 
     很高兴我的代码能跑在你的服务器上，如果对你有帮助的话，欢迎留下你的 star ⭐ 支持一下
+
