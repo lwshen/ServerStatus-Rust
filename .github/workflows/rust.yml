@@ -4,12 +4,13 @@ on:
   pull_request:
     branches: ["*"]
   push:
-    branches: ["dev"]
+    # master builds save the Rust cache; PRs can only restore caches from their own branch or the base branch
+    branches: ["master", "dev"]
 
 concurrency:
   # Documentation suggests ${{ github.head_ref }}, but that's only available on pull_request/pull_request_target triggers, so using ${{ github.ref }}.
-  # On main, we want all builds to complete even if merging happens faster to make it easier to discover at which point something broke.
-  group: ${{ github.ref == 'refs/heads/main' && format('ci-main-{0}', github.sha) || format('ci-{0}', github.ref) }}
+  # On master, we want all builds to complete (and save the cache) even if merging happens faster to make it easier to discover at which point something broke.
+  group: ${{ github.ref == 'refs/heads/master' && format('ci-master-{0}', github.sha) || format('ci-{0}', github.ref) }}
   cancel-in-progress: true
 
 env:
@@ -32,6 +33,11 @@ jobs:
           profile: minimal
           toolchain: stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          # only master saves (~1.5 GiB each); PRs restore it, so they don't fill the 10 GB repo cache quota
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+          # with #![deny(warnings)], a new clippy lint fails the run; still keep the compiled deps
+          cache-on-failure: true
       - name: Clippy
         run: cargo clippy
       - name: Build
