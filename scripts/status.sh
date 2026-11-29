@@ -13,6 +13,7 @@ Error="\033[31m[错误]\033[0m"
 Warning="\033[33m[警告]\033[0m"
 Tip="\033[32m[注意]\033[0m"
 
+REPO="${REPO:-lwshen/ServerStatus-Rust}"
 working_dir=/opt/ServerStatus
 
 client_dir="$working_dir/client"
@@ -166,7 +167,7 @@ function check_client() {
 
 # 获取仓库最新版本号,运行可获得 'v1.7.2' 这样的版本号
 function get_latest_version() {
-  api_url="https://api.github.com/repos/zdz/ServerStatus-Rust/releases/latest"
+  api_url="https://api.github.com/repos/${REPO}/releases/latest"
   local latest_version # 声明和赋值分开写，是编译器给的警告
   latest_version=$(wget -qO- "$api_url" | grep -Po '(?<="tag_name": ")[^"]*')
   echo "$latest_version"
@@ -192,15 +193,15 @@ function write_version(){
     conf_location=$1
     version=$2
     if grep -q "Version=" "$conf_location"; then # 如果已经存在 Version 字段，就替换
-        sed -i "s/Version=.*/Version=${version}/" "$conf_location"
+        sed -i "s/^#*Version=.*/#Version=${version}/" "$conf_location"
     else
-        sed -i "1iVersion=${version}" "$conf_location" # 在第一行插入
+        sed -i "1i#Version=${version}" "$conf_location" # 在第一行插入注释
     fi
 }
 
 # 写入 systemd 配置
 function write_server() {
-    local $latest_version
+    local latest_version
     latest_version=$(get_latest_version)
     echo -e "${Info} 写入systemd配置中"
     cat >${server_conf} <<-EOF
@@ -224,7 +225,7 @@ EOF
 }
 
 function write_client() {
-    local $latest_version
+    local latest_version
     latest_version=$(get_latest_version)
     echo -e "${Info} 写入systemd配置中"
     cat >${client_conf} <<-EOF
@@ -241,6 +242,7 @@ WorkingDirectory=${working_dir}
 ExecStart=$client_file -a "${PROTOCOL}://${MASTER}" -u ${USER} -p ${PASSWD}
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
+RestartSec=3
 
 [Install]
 WantedBy=multi-user.target
@@ -331,21 +333,22 @@ function get_status() {
         MIRROR="https://gh-proxy.com/"
     fi
     install_tool
-    rm -f *-unknown-*.zip stat_*
-    cd /tmp || exit
+    cd /tmp || exit 1
+    local zip_file="ServerStatus-${arch}-unknown-linux-musl.zip"
+    rm -f "$zip_file" stat_server stat_client config.toml
+
+    wget --no-check-certificate -q "${MIRROR}https://github.com/${REPO}/releases/latest/download/${zip_file}" || {
+        echo "文件下载失败！"
+        exit 1
+    }
 
     # 判断为空或者 "-a" "--all"，为空可以兼容前面的函数功能
     if [ -z "$1" ] || [ "$1" = "-a" ] || [ "$1" = "--all" ]; then
-        wget --no-check-certificate -q "${MIRROR}https://github.com/zdz/Serverstatus-Rust/releases/latest/download/server-${arch}-unknown-linux-musl.zip"
-        wget --no-check-certificate -q "${MIRROR}https://github.com/zdz/Serverstatus-Rust/releases/latest/download/client-${arch}-unknown-linux-musl.zip"
-        unzip -o server-${arch}-unknown-linux-musl.zip
-        unzip -o client-${arch}-unknown-linux-musl.zip
+        unzip -j -o "$zip_file" "*/stat_server" "*/stat_client" "config.toml" -d /tmp
     elif [ "$1" = "-s" ] || [ "$1" = "--server" ]; then
-        wget --no-check-certificate -q "${MIRROR}https://github.com/zdz/Serverstatus-Rust/releases/latest/download/server-${arch}-unknown-linux-musl.zip"
-        unzip -o server-${arch}-unknown-linux-musl.zip
+        unzip -j -o "$zip_file" "*/stat_server" "config.toml" -d /tmp
     elif [ "$1" = "-c" ] || [ "$1" = "--client" ]; then
-        wget --no-check-certificate -q "${MIRROR}https://github.com/zdz/Serverstatus-Rust/releases/latest/download/client-${arch}-unknown-linux-musl.zip"
-        unzip -o client-${arch}-unknown-linux-musl.zip
+        unzip -j -o "$zip_file" "*/stat_client" -d /tmp
     else
         echo "无效的参数"
         exit 1
@@ -457,6 +460,7 @@ function ssinstall() {
             if [ ! "$#" = 0 ]; then
                 echo -e "${Info} 下载 ${arch} 二进制文件"
                 [ -f "/tmp/stat_client" ] || get_status '-c'
+                mkdir -p ${client_dir}
                 mv $tmp_client_file $client_file
                 chmod +x $client_file
                 UPM="$1"; shift
@@ -495,6 +499,10 @@ function ssuninstall() {
 function ssupgrade() {
     local latest_version
     latest_version=$(get_latest_version)
+    if [ -z "$latest_version" ]; then
+        echo -e "${Error} 获取最新版本号失败，请检查网络连接"
+        exit 1
+    fi
 
     echo "Latest version of ServerStatus-Rust: $latest_version"
 
