@@ -149,6 +149,9 @@ recover_tpl = "😌 {{host.location}} 的 {{host.name}} 主机告警已恢复\n{
 # 理论上支持所有支持 webhook 的软件，如 Discord、 Slack、 飞书、 企业版微信(WorkWechat)、 钉钉(DingTalk)等。
 # webhook 调用基本上都差不多，差异只在最后返回的 json 结构，根据各自的 api 文档自行构建相应的 json 结构即可。
 # script 使用脚本引擎 https://rhai.rs/book/
+# 自定义告警("Custom" 事件)同样只发一次：一个 receiver 的整条消息算一条告警，持续 alert_for 秒才发，
+# 消息内容变了(比如又多了一个条件，数字变化不算)会重发；全部条件解除后脚本会再以 "CustomRecovered" 事件运行一次，
+# 用来发恢复通知，此时 alert 为触发时发出的结果对象；脚本里不处理这个事件就不发恢复通知
 [webhook]
 # 总开关
 enabled = false
@@ -164,6 +167,8 @@ enabled = false
   username = "u"
   password = "p"
   timeout = 5 #s
+  # 可选，默认 true；这里是原样转发每一次事件，所以关掉自定义告警去重，也不会有 "CustomRecovered" 事件
+  dedup = false
   # 简单发送一个 json 对象，#{} 为 Object 对象, [] 为数组
   # 最终结果, 固定结构 [是否发送通知，结果对象]
   script = """[true, #{config: config, event: event, host: host, ip_info: ip_info, sys_info:sys_info} ]"""
@@ -195,6 +200,9 @@ enabled = false
       },
       "NodeUp" => {     // 上线
           message = `😆 ${host.location} ${host.name} 主机恢复上线啦`;
+      },
+      "CustomRecovered" => {   // 自定义告警恢复
+          message = `😌 ${host.location} ${host.name} 主机告警已恢复`;
       }
     }
 
@@ -237,6 +245,9 @@ enabled = false
       },
       "NodeUp" => {     // 上线
           message = `😆 ${host.location} ${host.name} 主机恢复上线啦`;
+      },
+      "CustomRecovered" => {   // 自定义告警恢复
+          message = `😌 ${host.location} ${host.name} 主机告警已恢复`;
       }
     }
 
@@ -271,6 +282,9 @@ enabled = false
       },
       "NodeUp" => {     // 上线
           message = `😆 ${host.location} ${host.name} 主机恢复上线啦`;
+      },
+      "CustomRecovered" => {   // 自定义告警恢复
+          message = `😌 ${host.location} ${host.name} 主机告警已恢复`;
       }
     }
 
@@ -312,6 +326,9 @@ enabled = false
       },
       "NodeUp" => {     // 上线
           message = `😆 ${host.location} ${host.name} 主机恢复上线啦`;
+      },
+      "CustomRecovered" => {   // 自定义告警恢复
+          message = `😌 ${host.location} ${host.name} 主机告警已恢复`;
       }
     }
 

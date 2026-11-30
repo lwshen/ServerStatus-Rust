@@ -158,7 +158,7 @@ async fn main() -> Result<(), anyhow::Error> {
         notifies.lock().unwrap().push(o);
     }
     if cfg.webhook.enabled {
-        let o = Box::new(notifier::webhook::Webhook::new(&cfg.webhook));
+        let o = Box::new(notifier::webhook::Webhook::new(&cfg.webhook, cfg.alert_for));
         notifies.lock().unwrap().push(o);
     }
     // init notifier end
