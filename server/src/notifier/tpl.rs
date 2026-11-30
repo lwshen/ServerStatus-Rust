@@ -100,8 +100,7 @@ fn mark_lines(src: &str) -> Option<String> {
                     quote = Some(c);
                 } else if rest.starts_with(close) {
                     let body = &src[start..i];
-                    // raw 块里的定界符不是语法，这里分不清
-                    if body.ends_with(['-', '+']) || (close == "%}" && body.trim_start().starts_with("raw")) {
+                    if body.ends_with(['-', '+']) || (close == "%}" && !keeps_text_out_of_values(body)) {
                         return None;
                     }
                     inside = None;
@@ -125,6 +124,29 @@ fn mark_lines(src: &str) -> Option<String> {
         return None;
     }
     Some(out)
+}
+
+/// `{% ... %}` 里的这个标签不会把模板文本变成模板自己能读到的值。
+///
+/// `{% set x %}…{% endset %}`、macro、filter 这类会把一段模板文本（连同里面的标记）
+/// 捕获成值，模板再拿它做判断时结果就变了，去掉标记也挽回不了；raw 块里的定界符
+/// 不是语法，这里的扫描分不清。所以只认下面这几种，其它标签一律不加标记。
+fn keeps_text_out_of_values(tag: &str) -> bool {
+    let tag = tag.trim_start();
+    let name_len = tag
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(tag.len());
+    let (name, rest) = tag.split_at(name_len);
+    match name {
+        "if" | "elif" | "else" | "endif" | "endfor" | "with" | "endwith" => true,
+        // 递归循环里 loop(...) 的返回值是循环体渲染出的文本
+        "for" => !rest.split_whitespace().any(|word| word == "recursive"),
+        // 只有赋值形式 {% set a = ... %}：赋值目标后面紧跟着 =
+        "set" => rest
+            .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || "_.,() \t\r\n".contains(c))
+            .starts_with('='),
+        _ => false,
+    }
 }
 
 /// 把自定义告警模板的渲染结果拆成告警。
@@ -557,8 +579,52 @@ mod tests {
     }
 
     #[test]
+    fn captured_template_text_is_not_changed_by_marks() {
+        // 捕获到变量里的文本会被模板自己拿去判断，里面不能混进标记
+        let tpl = "
+{% set msg %}
+{% if host.cpu > 90 %}
+CPU 高 {{ host.cpu }}
+{% endif %}
+{% endset %}
+{% if msg | trim %}Alert: {{ msg | trim }}{% endif %}
+";
+        let n = Fake::new("t_capture", tpl, "已恢复: {{alert}}", 0);
+
+        n.notify_at(1000, &Event::Custom, &host(20.0, 10));
+        assert_eq!(n.take_sent(), NO_SEND);
+
+        n.notify_at(1030, &Event::Custom, &host(95.0, 10));
+        assert_eq!(n.take_sent(), ["❗Title\nAlert: CPU 高 95.0"]);
+    }
+
+    #[test]
+    fn only_tags_that_cannot_capture_text_are_marked() {
+        let marked = |tpl: &str| mark_lines(tpl).is_some();
+
+        assert!(marked(
+            "{% if host.cpu > 90 %}A{% elif host.cpu > 50 %}B{% else %}C{% endif %}"
+        ));
+        assert!(marked("{% for i in range(2) %}A{% else %}B{% endfor %}"));
+        assert!(marked("{% with x = 1 %}A{% endwith %}"));
+        assert!(marked("{% set x = host.cpu >= 90 %}{% set ns.a, b = 1, 2 %}A"));
+
+        assert!(!marked("{% set msg %}A{% endset %}"));
+        assert!(!marked("{% set msg | upper %}A{% endset %}"));
+        assert!(!marked("{% set msg | replace(old='a') %}A{% endset %}"));
+        assert!(!marked("{% macro m() %}A{% endmacro %}{{ m() }}"));
+        assert!(!marked("{% filter upper %}A{% endfilter %}"));
+        assert!(!marked("{% call m() %}A{% endcall %}"));
+        assert!(!marked("{% block b %}A{% endblock %}"));
+        assert!(!marked("{% autoescape true %}A{% endautoescape %}"));
+        assert!(!marked("{% include 'x' %}"));
+        // 递归循环里 loop(...) 的返回值是循环体渲染出的文本
+        assert!(!marked("{% for i in [[1]] recursive %}A{{ loop(i) }}{% endfor %}"));
+    }
+
+    #[test]
     fn templates_that_marks_could_change_are_left_alone() {
-        // 空白控制会连同标记两边的换行一起处理，raw 块里的定界符不是语法
+        // 空白控制会连同标记两边的换行一起处理
         assert_eq!(mark_lines("{% if host.cpu > 90 -%}\nA\n{%- endif %}"), None);
         assert_eq!(mark_lines("A {{- host.cpu }}"), None);
         assert_eq!(mark_lines("{% raw %}{{ x }}{% endraw %}"), None);
