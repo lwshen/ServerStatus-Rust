@@ -223,6 +223,38 @@ mod tests {
     }
 
     #[test]
+    fn multi_line_alerts_keep_their_lines_in_order() {
+        let tpl = r"
+{% if host.cpu > 90 %}
+<pre>
+😲 {{host.name}} CPU 超90%
+当前 {{ host.cpu | round }}%
+</pre>
+{% endif %}
+{% if host.hdd_used > 80 %}
+<pre>
+😲 {{host.name}} 硬盘超80%
+当前 {{ host.hdd_used }}%
+</pre>
+{% endif %}
+";
+        let n = Fake::new("t_multi_line", tpl, &default_recover_tpl(), 0);
+
+        n.notify_at(1000, &Event::Custom, &host(95.0, 85));
+        assert_eq!(
+            n.take_sent(),
+            ["❗Title\n<pre>\n😲 h1 CPU 超90%\n当前 95.0%\n</pre>\n<pre>\n😲 h1 硬盘超80%\n当前 85%\n</pre>"]
+        );
+
+        // 后一条先恢复，前一条还在
+        n.notify_at(1030, &Event::Custom, &host(95.0, 10));
+        assert_eq!(
+            n.take_sent(),
+            ["❗Title\n😌 🏠 h1 告警已恢复\n<pre>\n😲 h1 硬盘超80%\n当前 85%\n</pre>"]
+        );
+    }
+
+    #[test]
     fn empty_recover_tpl_turns_recovery_off() {
         let n = Fake::new("t_no_recover", CUSTOM_TPL, "", 0);
 

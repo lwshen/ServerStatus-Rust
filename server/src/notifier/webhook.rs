@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use tokio::time::Duration;
 
-use crate::notifier::alert::{alert_key, Alert, AlertTracker};
+use crate::notifier::alert::{MessageChange, MessageTracker};
 use crate::notifier::tpl::TAG_RECOVERED;
 use crate::notifier::{get_tag, now_secs, Event, HostStat, NOTIFIER_HANDLE};
 
@@ -46,7 +46,7 @@ pub struct Webhook {
     engine: Engine,
     ast_list: Vec<Option<AST>>,
     // 每个 receiver 一份告警状态
-    alerts: Vec<Mutex<AlertTracker>>,
+    alerts: Vec<Mutex<MessageTracker>>,
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -77,7 +77,7 @@ impl Webhook {
             alerts: cfg
                 .receiver
                 .iter()
-                .map(|_| Mutex::new(AlertTracker::new(alert_for)))
+                .map(|_| Mutex::new(MessageTracker::new(alert_for)))
                 .collect(),
         };
 
@@ -152,29 +152,17 @@ impl Webhook {
             return Ok(body.into_iter().collect());
         }
 
-        // 脚本返回什么结构都可以，所以一个 receiver 的整条消息算一条告警；
-        // 消息变了（去掉数字后比较，比如多了一个条件）按新告警重发
-        let still_alerting = body.is_some();
-        let active = body
-            .map(|body| Alert {
-                key: alert_key(&body),
-                text: body,
-            })
-            .into_iter()
-            .collect();
-        let change = self.alerts[idx].lock().unwrap().update(&stat.name, now, active);
-        let mut out = change.fired;
-
-        // 脚本不再要求发送才算恢复，换了一条消息不算
-        if !still_alerting {
-            if let Some(sent) = change.recovered.into_iter().next() {
+        // 脚本返回什么结构都可以，所以一个 receiver 的整条消息算一条告警
+        let change = self.alerts[idx].lock().unwrap().update(&stat.name, now, body);
+        Ok(match change {
+            MessageChange::None => Vec::new(),
+            MessageChange::Send(body) => vec![body],
+            MessageChange::Recovered(sent) => {
                 let alert = to_dynamic(serde_json::from_str::<serde_json::Value>(&sent)?)?;
                 // 没处理这个事件的旧脚本不会返回发送，也就没有恢复通知
-                out.extend(self.eval(idx, TAG_RECOVERED, stat, alert)?);
+                self.eval(idx, TAG_RECOVERED, stat, alert)?.into_iter().collect()
             }
-        }
-
-        Ok(out)
+        })
     }
 
     fn call_webhook(&self, r: &'static Receiver, content: String) {
@@ -378,6 +366,54 @@ mod tests {
         assert_eq!(
             bodies(&w, 50_060, &Event::Custom, &host(20.0, 10)),
             [r#"{"text":"recovered h1, was: cpu 95.0 | hdd 86"}"#]
+        );
+    }
+
+    /// 硬盘告警在 1300 发出（alert_for = 300）。
+    fn webhook_with_hdd_alert_sent() -> Webhook {
+        let w = webhook(vec![receiver(SCRIPT)], 300);
+        assert_eq!(bodies(&w, 1000, &Event::Custom, &host(20.0, 85)), NO_SEND);
+        assert_eq!(
+            bodies(&w, 1300, &Event::Custom, &host(20.0, 85)),
+            [r#"{"text":"hdd 85"}"#]
+        );
+        w
+    }
+
+    #[test]
+    fn clearing_while_a_changed_message_waits_still_sends_recovery() {
+        let w = webhook_with_hdd_alert_sent();
+
+        // CPU 也超了一次检查（新消息还在等待），随后全部解除
+        assert_eq!(bodies(&w, 1330, &Event::Custom, &host(95.0, 85)), NO_SEND);
+        assert_eq!(
+            bodies(&w, 1360, &Event::Custom, &host(20.0, 10)),
+            [r#"{"text":"recovered h1, was: hdd 85"}"#]
+        );
+    }
+
+    #[test]
+    fn a_brief_change_does_not_resend_the_alert() {
+        let w = webhook_with_hdd_alert_sent();
+
+        // CPU 瞬时尖峰让消息变了一下，又变回已经发过的硬盘告警
+        assert_eq!(bodies(&w, 1330, &Event::Custom, &host(95.0, 85)), NO_SEND);
+        assert_eq!(bodies(&w, 1360, &Event::Custom, &host(20.0, 85)), NO_SEND);
+        assert_eq!(bodies(&w, 1700, &Event::Custom, &host(20.0, 86)), NO_SEND);
+    }
+
+    #[test]
+    fn a_changed_message_that_lasts_is_sent_and_used_for_recovery() {
+        let w = webhook_with_hdd_alert_sent();
+
+        assert_eq!(bodies(&w, 1330, &Event::Custom, &host(95.0, 85)), NO_SEND);
+        assert_eq!(
+            bodies(&w, 1630, &Event::Custom, &host(96.0, 85)),
+            [r#"{"text":"cpu 96.0 | hdd 85"}"#]
+        );
+        assert_eq!(
+            bodies(&w, 1660, &Event::Custom, &host(20.0, 10)),
+            [r#"{"text":"recovered h1, was: cpu 96.0 | hdd 85"}"#]
         );
     }
 
