@@ -105,6 +105,9 @@ pub struct Config {
     pub grpc_addr: String,
     #[serde(default = "Default::default")]
     pub notify_interval: u64,
+    // 自定义告警的条件持续多少秒才触发，0 为立即触发
+    #[serde(default = "Default::default")]
+    pub alert_for: u64,
     #[serde(default = "Default::default")]
     pub offline_threshold: u64,
     #[serde(default = "Default::default")]
@@ -243,4 +246,82 @@ pub fn test_from_file(cfg: &str) -> Result<Config> {
         .map(|contents| toml::from_str::<Config>(&contents))
         .unwrap()
         .map_err(anyhow::Error::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notifier::tpl::default_recover_tpl;
+
+    // 升级前的配置：没有 alert_for，也没有 recover_tpl
+    const OLD_CONFIG: &str = r#"
+notify_interval = 30
+
+[tgbot]
+enabled = true
+bot_token = "t"
+chat_id = "c"
+title = "T"
+online_tpl = "up"
+offline_tpl = "down"
+custom_tpl = ""
+
+[wechat]
+enabled = false
+corp_id = "c"
+corp_secret = "s"
+agent_id = "a"
+title = "T"
+online_tpl = "up"
+offline_tpl = "down"
+custom_tpl = ""
+
+[email]
+enabled = false
+server = "smtp"
+username = "u"
+password = "p"
+to = "a@b.c"
+subject = "s"
+title = "T"
+online_tpl = "up"
+offline_tpl = "down"
+custom_tpl = ""
+"#;
+
+    #[test]
+    fn old_config_still_loads_with_alert_defaults() {
+        let cfg = toml::from_str::<Config>(OLD_CONFIG).unwrap();
+
+        assert_eq!(cfg.alert_for, 0);
+        assert_eq!(cfg.tgbot.recover_tpl, default_recover_tpl());
+        assert_eq!(cfg.wechat.recover_tpl, default_recover_tpl());
+        assert_eq!(cfg.email.recover_tpl, default_recover_tpl());
+    }
+
+    #[test]
+    fn alert_settings_are_read_from_config() {
+        let content = format!(
+            "alert_for = 300\n{}",
+            OLD_CONFIG.replace(
+                "custom_tpl = \"\"\n\n[wechat]",
+                "custom_tpl = \"\"\nrecover_tpl = \"\"\n\n[wechat]"
+            )
+        );
+        let cfg = toml::from_str::<Config>(&content).unwrap();
+
+        assert_eq!(cfg.alert_for, 300);
+        assert_eq!(cfg.tgbot.recover_tpl, "");
+        assert_eq!(cfg.wechat.recover_tpl, default_recover_tpl());
+    }
+
+    #[test]
+    fn sample_config_loads() {
+        let content = include_str!("../../config.toml");
+        let cfg = toml::from_str::<Config>(content).unwrap();
+
+        // 顶层配置项要写在 [tgbot] 之前，否则会被当成 tgbot 的字段
+        assert!(content.find("\nalert_for").unwrap() < content.find("\n[tgbot]").unwrap());
+        assert_eq!(cfg.alert_for, 0);
+    }
 }

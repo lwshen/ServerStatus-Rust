@@ -278,6 +278,8 @@ impl StatsMgr {
                             }
 
                             // determine notify event (o is dropped after this block)
+                            // Custom 只是「该检查自定义告警了」，条件在各通知器的模板里，
+                            // 去重 / 持续时长 / 恢复也在那边做（notifier/alert.rs）
                             if o.notify && latest_notify_ts + cfg.notify_interval < now {
                                 if o.online4 || o.online6 {
                                     Some(Event::Custom)

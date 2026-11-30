@@ -6,11 +6,13 @@ use lettre::{
     AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
 };
 use log::{error, info};
-use minijinja::context;
 use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
 
-use crate::jinja::{add_template, render_template};
-use crate::notifier::{get_tag, Event, HostStat, NOTIFIER_HANDLE};
+use crate::jinja::add_template;
+use crate::notifier::alert::AlertTracker;
+use crate::notifier::tpl::{add_custom_template, default_recover_tpl, notify_by_tpl, TAG_RECOVERED};
+use crate::notifier::{get_tag, now_secs, Event, HostStat, NOTIFIER_HANDLE};
 
 const KIND: &str = "email";
 
@@ -26,18 +28,26 @@ pub struct Config {
     pub online_tpl: String,
     pub offline_tpl: String,
     pub custom_tpl: String,
+    // 自定义告警恢复通知，置空则不发
+    #[serde(default = "default_recover_tpl")]
+    pub recover_tpl: String,
 }
 
 pub struct Email {
     config: &'static Config,
+    alerts: Mutex<AlertTracker>,
 }
 
 impl Email {
-    pub fn new(cfg: &'static Config) -> Self {
-        let o = Self { config: cfg };
+    pub fn new(cfg: &'static Config, alert_for: u64) -> Self {
+        let o = Self {
+            config: cfg,
+            alerts: Mutex::new(AlertTracker::new(alert_for)),
+        };
         add_template(KIND, get_tag(&Event::NodeUp), o.config.online_tpl.clone());
         add_template(KIND, get_tag(&Event::NodeDown), o.config.offline_tpl.clone());
-        add_template(KIND, get_tag(&Event::Custom), o.config.custom_tpl.clone());
+        add_custom_template(KIND, &o.config.custom_tpl);
+        add_template(KIND, TAG_RECOVERED, o.config.recover_tpl.clone());
         o
     }
 }
@@ -93,23 +103,6 @@ impl crate::notifier::Notifier for Email {
     }
 
     fn notify(&self, e: &Event, stat: &HostStat) -> Result<()> {
-        render_template(
-            self.kind(),
-            get_tag(e),
-            context!(host => stat, config => self.config, ip_info => stat.ip_info, sys_info => stat.sys_info),
-            true,
-        )
-        .map(|content| match *e {
-            Event::NodeUp | Event::NodeDown => self.send_notify(content).unwrap(),
-            Event::Custom => {
-                info!("render.custom.tpl => {content}");
-                if !content.is_empty() {
-                    self.send_notify(format!("{}\n{}", self.config.title, content))
-                        .unwrap_or_else(|err| {
-                            error!("send_msg err => {err:?}");
-                        });
-                }
-            }
-        })
+        notify_by_tpl(self, self.config, &self.config.title, &self.alerts, e, stat, now_secs())
     }
 }
