@@ -58,12 +58,10 @@ where
         get_tag(e),
         context!(host => stat, config => config, ip_info => stat.ip_info, sys_info => stat.sys_info),
     )?;
-    info!("render.custom.tpl => {content}");
+    let active = alerts_from_lines(&content);
+    info!("render.custom.tpl => {active:?}");
 
-    let change = alerts
-        .lock()
-        .unwrap()
-        .update(&stat.name, now, alerts_from_lines(&content));
+    let change = alerts.lock().unwrap().update(&stat.name, now, active);
 
     if !change.fired.is_empty() {
         notifier.send_notify(format!("{title}\n{}", change.fired.join("\n")))?;

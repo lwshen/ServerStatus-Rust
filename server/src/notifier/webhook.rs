@@ -370,13 +370,13 @@ mod tests {
         );
         // 硬盘告警还在，CPU 也超了：消息变了，重发，不算恢复
         assert_eq!(
-            bodies(&w, 90_000, &Event::Custom, &host(95.0, 86)),
+            bodies(&w, 50_000, &Event::Custom, &host(95.0, 86)),
             [r#"{"text":"cpu 95.0 | hdd 86"}"#]
         );
-        assert_eq!(bodies(&w, 90_030, &Event::Custom, &host(96.0, 87)), NO_SEND);
+        assert_eq!(bodies(&w, 50_030, &Event::Custom, &host(96.0, 87)), NO_SEND);
         // 全部解除才发恢复
         assert_eq!(
-            bodies(&w, 90_060, &Event::Custom, &host(20.0, 10)),
+            bodies(&w, 50_060, &Event::Custom, &host(20.0, 10)),
             [r#"{"text":"recovered h1, was: cpu 95.0 | hdd 86"}"#]
         );
     }
@@ -468,7 +468,10 @@ mod tests {
             ..Default::default()
         };
         let sent_to = |now, stat: &HostStat| -> Vec<usize> {
-            w.outgoing(&Event::Custom, stat, now).into_iter().map(|(idx, _)| idx).collect()
+            w.outgoing(&Event::Custom, stat, now)
+                .into_iter()
+                .map(|(idx, _)| idx)
+                .collect()
         };
 
         // 0 是原样转发的通用 receiver(dedup = false)，1~4 是 Discord / Slack / WorkWechat / Bark
@@ -476,7 +479,10 @@ mod tests {
         assert_eq!(sent_to(1030, &mem(96)), [0]);
 
         let recovered = w.outgoing(&Event::Custom, &mem(5), 1060);
-        assert_eq!(recovered.iter().map(|(idx, _)| *idx).collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
+        assert_eq!(
+            recovered.iter().map(|(idx, _)| *idx).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4]
+        );
         for (_, body) in &recovered[1..] {
             assert!(body.contains("告警已恢复"), "{body}");
         }

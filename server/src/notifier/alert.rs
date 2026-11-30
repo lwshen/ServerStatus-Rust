@@ -38,11 +38,23 @@ struct AlertState {
     text: String,
 }
 
+#[derive(Debug, Default)]
+struct HostAlerts {
+    /// 上一次检查的时间
+    checked: u64,
+    // 每台主机的告警很少，用 Vec 保持模板里的先后顺序
+    states: Vec<AlertState>,
+}
+
+/// 主机这么久没被检查过，就当它已经不在了（没发掉线事件就消失的主机，比如动态注册的被清理掉）。
+const STALE_SECS: u64 = 24 * 3600;
+
 #[derive(Debug)]
 pub struct AlertTracker {
     hold_secs: u64,
-    // 每台主机的告警很少，用 Vec 保持模板里的先后顺序
-    hosts: HashMap<String, Vec<AlertState>>,
+    hosts: HashMap<String, HostAlerts>,
+    /// 上一次清理过期主机的时间
+    pruned: u64,
 }
 
 impl AlertTracker {
@@ -51,6 +63,7 @@ impl AlertTracker {
         Self {
             hold_secs,
             hosts: HashMap::new(),
+            pruned: 0,
         }
     }
 
@@ -69,7 +82,17 @@ impl AlertTracker {
             }
         }
 
-        let states = self.hosts.entry(host.to_string()).or_default();
+        if now.saturating_sub(self.pruned) >= STALE_SECS / 2 {
+            self.pruned = now;
+            self.hosts.retain(|_, o| now.saturating_sub(o.checked) < STALE_SECS);
+        }
+
+        let entry = self.hosts.entry(host.to_string()).or_default();
+        if now.saturating_sub(entry.checked) >= STALE_SECS {
+            entry.states.clear();
+        }
+        entry.checked = now;
+        let states = &mut entry.states;
 
         // 不再成立：触发过的发恢复，还在等待的直接丢掉（下次重新计时）
         states.retain_mut(|state| {
@@ -236,11 +259,11 @@ mod tests {
         t.update("h1", 1000, active(&[HDD]));
         assert_eq!(t.update("h1", 1300, active(&[HDD])), fired(&[HDD]));
         // 硬盘告警已经触发很久，之后内存也超了
-        assert_eq!(t.update("h1", 90_000, active(&[MEM, HDD])), Transition::default());
-        assert_eq!(t.update("h1", 90_300, active(&[MEM, HDD])), fired(&[MEM]));
+        assert_eq!(t.update("h1", 50_000, active(&[MEM, HDD])), Transition::default());
+        assert_eq!(t.update("h1", 50_300, active(&[MEM, HDD])), fired(&[MEM]));
         // 内存恢复，硬盘仍在告警
-        assert_eq!(t.update("h1", 90_330, active(&[HDD])), recovered(&[MEM]));
-        assert_eq!(t.update("h1", 90_360, active(&[])), recovered(&[HDD]));
+        assert_eq!(t.update("h1", 50_330, active(&[HDD])), recovered(&[MEM]));
+        assert_eq!(t.update("h1", 50_360, active(&[])), recovered(&[HDD]));
     }
 
     #[test]
@@ -262,6 +285,21 @@ mod tests {
         // 掉线不算恢复；重新上线后从头计时
         assert_eq!(t.update("h1", 1400, active(&[MEM, HDD])), Transition::default());
         assert_eq!(t.update("h1", 1700, active(&[MEM, HDD])), fired(&[MEM, HDD]));
+    }
+
+    #[test]
+    fn a_host_not_checked_for_a_day_is_forgotten() {
+        const DAY: u64 = 24 * 3600;
+        let mut t = AlertTracker::new(0);
+        t.update("gone", 1000, active(&[MEM]));
+        t.update("h1", 1000, active(&[HDD]));
+        // gone 没发掉线事件就消失了（比如动态注册的主机被清理），h1 一直在检查
+        t.update("h1", 1000 + DAY / 2, active(&[HDD]));
+        t.update("h1", 1000 + DAY, active(&[HDD]));
+        // 很久以后同名主机回来：不发恢复，按新告警处理
+        assert_eq!(t.update("gone", 1030 + DAY, active(&[])), Transition::default());
+        assert_eq!(t.update("gone", 1060 + DAY, active(&[MEM])), fired(&[MEM]));
+        assert_eq!(t.update("h1", 1060 + DAY, active(&[])), recovered(&[HDD]));
     }
 
     #[test]
