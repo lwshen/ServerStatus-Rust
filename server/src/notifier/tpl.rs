@@ -624,6 +624,86 @@ mod tests {
         assert_eq!(n.take_sent(), ["❗Title\nCPU 96.0"]);
     }
 
+    /// 三条只差数字的告警（身份只能靠行号区分），用各种写法排进模板，
+    /// 穷举三个条件的全部组合：每条告警的身份不随其它条件变化，三条互不相同，
+    /// 加了标记渲染出来的文字和原模板逐字相同。
+    #[test]
+    fn every_alert_keeps_one_identity_in_every_combination() {
+        let layouts = [
+            // 标签各占一行（示例配置的写法）
+            "{% if <A> %}\n<TA>\n{% endif %}\n\n{% if <B> %}\n<TB>\n{% endif %}\n\n{% if <C> %}\n<TC>\n{% endif %}\n",
+            // 一行一个 if
+            "{% if <A> %}<TA>{% endif %}\n{% if <B> %}<TB>{% endif %}\n{% if <C> %}<TC>{% endif %}",
+            // endif 和下一个 if 在同一行
+            "{% if <A> %}\n<TA>\n{% endif %}{% if <B> %}\n<TB>\n{% endif %}{% if <C> %}\n<TC>\n{% endif %}",
+            // endif、下一个 if 和它的文字都在同一行
+            "{% if <A> %}\n<TA>\n{% endif %}{% if <B> %}<TB>\n{% endif %}{% if <C> %}<TC>\n{% endif %}",
+            // 文字和 endif 在同一行
+            "{% if <A> %}\n<TA>{% endif %}\n{% if <B> %}\n<TB>{% endif %}\n{% if <C> %}\n<TC>{% endif %}",
+            // if / else
+            "{% if <A> %}\n<TA>\n{% else %}\n{% if <B> %}\n<TB>\n{% endif %}\n{% endif %}\n{% if <C> %}\n<TC>\n{% endif %}",
+            // else 和后面的标签挤在同一行
+            "{% if <A> %}\n<TA>\n{% else %}{% if <B> %}\n<TB>\n{% endif %}{% endif %}{% if <C> %}\n<TC>\n{% endif %}",
+            // if / elif / else 各占一行
+            "{% if <A> %}\n<TA>\n{% elif <B> %}\n<TB>\n{% else %}\n{% if <C> %}\n<TC>\n{% endif %}\n{% endif %}",
+            // 嵌套 if
+            "{% if <A> %}\n<TA>\n{% if <B> %}\n<TB>\n{% if <C> %}\n<TC>\n{% endif %}\n{% endif %}\n{% endif %}",
+            // 外面套一层 if，里面是并列的条件
+            "{% if host.name %}\n{% if <A> %}\n<TA>\n{% endif %}\n{% if <B> %}\n<TB>\n{% endif %}\n{% if <C> %}\n<TC>\n{% endif %}\n{% endif %}",
+            // 跨行的标签，中间夹着 set 赋值、with 和注释
+            "{% set limit = 5 %}\n{% if <A>\n   and limit %}\n<TA>\n{% endif %}{# 注释\n第二行 #}\n{% with x = 1 %}{% if <B> %}\n<TB>\n{% endif %}{% endwith %}\n{% if <C> %}<TC>{% endif %}",
+            // 只循环一次的 for
+            "{% for i in range(1) %}\n{% if <A> %}\n<TA>\n{% endif %}{% if <B> %}\n<TB>\n{% endif %}\n{% endfor %}{% if <C> %}\n<TC>\n{% endif %}",
+        ];
+        let names = ["1分钟负载", "5分钟负载", "15分钟负载"];
+
+        for layout in layouts {
+            let tpl = layout
+                .replace("<A>", "host.load_1 > 5")
+                .replace("<B>", "host.load_5 > 5")
+                .replace("<C>", "host.load_15 > 5")
+                .replace("<TA>", "1分钟负载 {{ host.load_1 }}")
+                .replace("<TB>", "5分钟负载 {{ host.load_5 }}")
+                .replace("<TC>", "15分钟负载 {{ host.load_15 }}");
+            let marked = mark_lines(&tpl).unwrap_or_else(|| panic!("not marked: {tpl}"));
+
+            let mut keys: [Option<String>; 3] = [None, None, None];
+            for combination in 0..8 {
+                let value = |bit: u32, high: f64| if combination & (1 << bit) == 0 { 1.0 } else { high };
+                let stat = HostStat {
+                    name: "h1".into(),
+                    load_1: value(0, 9.5),
+                    load_5: value(1, 8.5),
+                    load_15: value(2, 7.5),
+                    ..Default::default()
+                };
+                let raw = render(&tpl, &stat);
+                let rendered = render(&marked, &stat);
+                assert_eq!(unmarked(&rendered), raw, "{tpl}");
+
+                let alerts = alerts_from_render(&rendered);
+                let lines: Vec<&str> = raw.lines().map(str::trim).filter(|o| !o.is_empty()).collect();
+                assert_eq!(
+                    alerts.iter().map(|o| o.text.as_str()).collect::<Vec<_>>(),
+                    lines,
+                    "{tpl}"
+                );
+
+                for alert in alerts {
+                    let idx = names.iter().position(|o| alert.text.starts_with(o)).unwrap();
+                    let key = keys[idx].get_or_insert_with(|| alert.key.clone());
+                    assert_eq!(*key, alert.key, "{} in combination {combination} of {tpl}", names[idx]);
+                }
+            }
+
+            let keys = keys.map(|o| o.unwrap_or_else(|| panic!("an alert never rendered: {tpl}")));
+            assert!(
+                keys[0] != keys[1] && keys[1] != keys[2] && keys[0] != keys[2],
+                "{keys:?} of {tpl}"
+            );
+        }
+    }
+
     #[test]
     fn text_around_an_inline_tag_stays_one_line() {
         let tpl =
