@@ -40,8 +40,11 @@ pub fn add_custom_template(kind: &str, tpl: &str) {
     env.add_template_owned(name, tpl.to_string()).unwrap();
 }
 
-/// 给模板每个源码行的行首加上行号标记；不能保证渲染结果不变时返回 `None`。
+/// 给模板加上行号标记；不能保证渲染结果不变时返回 `None`。
 ///
+/// 标记加在每个源码行的行首和每个 `{% %}` 标签之后：一段文字只有和它前面的标记处在
+/// 同一个分支里，才能保证「文字渲染出来了，标记也一定在」，所以行首的标记不够
+/// （`{% endif %}` 开头的行，行首还在上一个分支里）。
 /// 标记只能加在模板的普通文本里：跨行的 `{{ }}`、`{% %}`、`{# #}` 内部不加。
 fn mark_lines(src: &str) -> Option<String> {
     if src.contains([MARK_START, MARK_END]) {
@@ -55,6 +58,8 @@ fn mark_lines(src: &str) -> Option<String> {
     let mut inside: Option<(&str, usize)> = None;
     // 定界符里的字符串字面量用的引号
     let mut quote: Option<char> = None;
+    // `{{ }}` 里字典字面量的嵌套层数，`{{ {'a': {'b': 1}} }}` 里的 }} 不是结束符
+    let mut braces = 0_usize;
 
     let mut i = 0;
     while let Some(c) = src[i..].chars().next() {
@@ -98,6 +103,10 @@ fn mark_lines(src: &str) -> Option<String> {
                     }
                 } else if close != "#}" && (c == '"' || c == '\'') {
                     quote = Some(c);
+                } else if close == "}}" && c == '{' {
+                    braces += 1;
+                } else if close == "}}" && c == '}' && braces > 0 {
+                    braces -= 1;
                 } else if rest.starts_with(close) {
                     let body = &src[start..i];
                     if body.ends_with(['-', '+']) || (close == "%}" && !keeps_text_out_of_values(body)) {
@@ -106,6 +115,9 @@ fn mark_lines(src: &str) -> Option<String> {
                     inside = None;
                     out.push_str(close);
                     i += 2;
+                    if close == "%}" {
+                        write!(out, "{MARK_START}{line}{MARK_END}").ok()?;
+                    }
                     continue;
                 }
             }
@@ -158,27 +170,43 @@ fn alerts_from_render(content: &str) -> Vec<Alert> {
     let mut chunks = content.split(MARK_START);
     let mut alerts = alerts_from_lines(chunks.next().unwrap_or_default());
 
+    // 同一个源码行上相邻的几段（行首和各个标签之后各有一个标记）合成一条
+    let mut current: Option<(&str, String)> = None;
     for chunk in chunks {
         let Some((line, text)) = chunk.split_once(MARK_END) else {
+            alerts.extend(current.take().and_then(line_alert));
             alerts.extend(alerts_from_lines(chunk));
             continue;
         };
-        // 变量的值里带换行时，后面几行没有标记，和所在的源码行算同一条
-        let text = text
-            .lines()
-            .map(str::trim)
-            .filter(|o| !o.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        if !text.is_empty() {
-            alerts.push(Alert {
-                key: format!("{line}:{}", alert_key(&text)),
-                text,
-            });
+        match &mut current {
+            Some((same, joined)) if *same == line => joined.push_str(text),
+            _ => {
+                alerts.extend(current.take().and_then(line_alert));
+                current = Some((line, text.to_string()));
+            }
         }
     }
+    alerts.extend(current.and_then(line_alert));
 
     alerts
+}
+
+/// 模板第 `line` 行渲染出的 `text` 对应的告警，没有内容则没有告警。
+fn line_alert((line, text): (&str, String)) -> Option<Alert> {
+    // 变量的值里带换行时会有好几行，和所在的源码行算同一条
+    let text = text
+        .lines()
+        .map(str::trim)
+        .filter(|o| !o.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.is_empty() {
+        return None;
+    }
+    Some(Alert {
+        key: format!("{line}:{}", alert_key(&text)),
+        text,
+    })
 }
 
 /// 渲染 `e` 对应的模板并发送。
@@ -572,8 +600,46 @@ mod tests {
 
         assert_eq!(
             marked,
-            "\u{1}1\u{2}{% if host.cpu > 90\n   and host.name %}\n\u{1}3\u{2}A {{ host.cpu\n | round }} {{ '%}\n}}' }}\n\u{1}6\u{2}{# 注释\n第二行 #}B\n\u{1}8\u{2}{% endif %}\n"
+            "\u{1}1\u{2}{% if host.cpu > 90\n   and host.name %}\u{1}2\u{2}\n\u{1}3\u{2}A {{ host.cpu\n | round }} {{ '%}\n}}' }}\n\u{1}6\u{2}{# 注释\n第二行 #}B\n\u{1}8\u{2}{% endif %}\u{1}8\u{2}\n"
         );
+        let stat = host(95.0, 10);
+        assert_eq!(unmarked(&render(&marked, &stat)), render(tpl, &stat));
+    }
+
+    #[test]
+    fn an_alert_after_a_closing_tag_on_the_same_line_keeps_its_identity() {
+        // 第 3 行行首还在 CPU 的 if 里面，硬盘告警在 endif 之后
+        let tpl = "{% if host.cpu > 90 %}\nCPU {{host.cpu}}\n{% endif %}{% if host.hdd_used > 80 %}HDD {{host.hdd_used}}\n{% endif %}";
+        let n = Fake::new("t_closing_tag", tpl, "已恢复: {{alert}}", 300);
+
+        n.notify_at(1000, &Event::Custom, &host(95.0, 85));
+        n.notify_at(1300, &Event::Custom, &host(95.0, 85));
+        assert_eq!(n.take_sent(), ["❗Title\nCPU 95.0\nHDD 85"]);
+
+        // CPU 恢复又超限，硬盘一直在告警：只有 CPU 的通知
+        n.notify_at(1330, &Event::Custom, &host(20.0, 85));
+        assert_eq!(n.take_sent(), ["❗Title\n已恢复: CPU 95.0"]);
+        n.notify_at(1360, &Event::Custom, &host(95.0, 85));
+        n.notify_at(1660, &Event::Custom, &host(96.0, 86));
+        assert_eq!(n.take_sent(), ["❗Title\nCPU 96.0"]);
+    }
+
+    #[test]
+    fn text_around_an_inline_tag_stays_one_line() {
+        let tpl =
+            "{% if host.cpu > 90 %}\nCPU 高{% if host.cpu > 95 %}(严重){% endif %} 当前 {{ host.cpu }}\n{% endif %}";
+        let n = Fake::new("t_inline_tag", tpl, "已恢复: {{alert}}", 0);
+
+        n.notify_at(1000, &Event::Custom, &host(97.0, 10));
+        assert_eq!(n.take_sent(), ["❗Title\nCPU 高(严重) 当前 97.0"]);
+    }
+
+    #[test]
+    fn marks_stay_out_of_expressions_with_nested_braces() {
+        let tpl = "{{ {'a': {'b': 1}}\n['a']['b'] }} A\nB";
+        let marked = mark_lines(tpl).unwrap();
+
+        assert_eq!(marked, "\u{1}1\u{2}{{ {'a': {'b': 1}}\n['a']['b'] }} A\n\u{1}3\u{2}B");
         let stat = host(95.0, 10);
         assert_eq!(unmarked(&render(&marked, &stat)), render(tpl, &stat));
     }
