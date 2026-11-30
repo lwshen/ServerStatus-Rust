@@ -279,8 +279,10 @@ hosts_group = [
 group_gc = 30
 
 # 不开启告警，可忽略后面配置，或者删除不需要的通知方式
-# 告警间隔默认为30s
+# 告警检查间隔默认为30s，上下线和自定义告警都按这个间隔检查
 notify_interval = 30
+# 自定义告警(custom_tpl)的条件持续多少秒才触发，默认 0 立即触发，详见 3.3
+alert_for = 0
 # https://core.telegram.org/bots/api
 # https://jinja.palletsprojects.com/en/3.0.x/templates/#if
 [tgbot]
@@ -304,6 +306,8 @@ custom_tpl = """
 <pre>😲 {{host.name}} 主机硬盘使用率超50%, 当前{{ (100 * host.hdd_used / host.hdd_total) | round }}% </pre>
 {% endif %}
 """
+# 自定义告警恢复通知，{{alert}} 为触发时发出的告警内容；不写用默认文案，置空则不发恢复通知
+recover_tpl = "😌 {{host.location}} {{host.name}} 告警已恢复\n{{alert}}"
 
 # wechat, email, webhook 等其它通知方式 配置详细见 config.toml
 ```
@@ -334,6 +338,37 @@ docker compose up -d
 # 升级
 docker compose pull && docker compose up -d
 ```
+
+### 3.3 自定义告警：去重、持续时长和恢复通知
+
+自定义告警（`custom_tpl`）每隔 `notify_interval` 检查一次：
+
+- **只发一次**：同一条告警触发后，只要条件一直成立就不再重复发
+- **持续时长**：`alert_for = 300` 表示条件连续成立 300 秒才触发，中途有一次检查不成立就重新计时，用来过滤 CPU 瞬时尖峰；默认 `0` 为立即触发
+- **恢复通知**：已触发的告警条件解除后，按 `recover_tpl` 发一条恢复通知，`{{alert}}` 是触发时发出的告警内容；`recover_tpl = ""` 则不发
+
+```toml
+# 顶层配置，要写在 [tgbot] 等通知配置之前
+alert_for = 300
+
+[tgbot]
+# ...
+custom_tpl = """
+{% if host.cpu > 90 %}
+<pre>😲 {{host.name}} 主机 CPU 使用率超90%, 当前{{ host.cpu | round }}%</pre>
+{% endif %}
+"""
+recover_tpl = "😌 {{host.location}} {{host.name}} 告警已恢复\n{{alert}}"
+```
+
+几点说明：
+
+- `custom_tpl` 渲染结果的**每一行是一条告警**，各自计时、去重和恢复，互不影响，所以一条告警请写在一行里
+- 告警靠「去掉数字后的文本」来识别，`当前 85%` 变成 `当前 97%` 仍是同一条；如果一行里有会变化的非数字内容（比如单位从 `MiB` 变成 `GiB`），会被当成一条新告警
+- `alert_for` 的精度是 `notify_interval`（最小 30s），对所有自定义告警生效，暂不支持每条告警单独设置
+- 主机掉线时清空它的告警状态，不发恢复通知；重新上线后条件仍成立会重新计时并再次告警
+- 告警状态只在内存里，服务端重启后正在告警的会重新发一次
+- `[log]` 不去重，仍然记录每一次事件，方便调试模板
 
 ## 4. 客户端说明
 

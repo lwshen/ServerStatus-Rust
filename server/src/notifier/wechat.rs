@@ -1,15 +1,17 @@
 #![deny(warnings)]
 use anyhow::Result;
 use log::{error, info};
-use minijinja::context;
 use reqwest;
 use serde::{Deserialize, Serialize};
 use serde_json;
 use std::collections::HashMap;
+use std::sync::Mutex;
 use tokio::time::Duration;
 
-use crate::jinja::{add_template, render_template};
-use crate::notifier::{get_tag, Event, HostStat, NOTIFIER_HANDLE};
+use crate::jinja::add_template;
+use crate::notifier::alert::AlertTracker;
+use crate::notifier::tpl::{default_recover_tpl, notify_by_tpl, TAG_RECOVERED};
+use crate::notifier::{get_tag, now_secs, Event, HostStat, NOTIFIER_HANDLE};
 
 // https://qydev.weixin.qq.com/wiki/index.php?title=%E4%B8%BB%E5%8A%A8%E8%B0%83%E7%94%A8
 // https://qydev.weixin.qq.com/wiki/index.php?title=%E5%8F%91%E9%80%81%E6%8E%A5%E5%8F%A3%E8%AF%B4%E6%98%8E
@@ -26,22 +28,28 @@ pub struct Config {
     pub online_tpl: String,
     pub offline_tpl: String,
     pub custom_tpl: String,
+    // 自定义告警恢复通知，置空则不发
+    #[serde(default = "default_recover_tpl")]
+    pub recover_tpl: String,
 }
 
 pub struct WeChat {
     config: &'static Config,
+    alerts: Mutex<AlertTracker>,
     http_client: reqwest::Client,
 }
 
 impl WeChat {
-    pub fn new(cfg: &'static Config) -> Self {
+    pub fn new(cfg: &'static Config, alert_for: u64) -> Self {
         let o = Self {
             config: cfg,
+            alerts: Mutex::new(AlertTracker::new(alert_for)),
             http_client: reqwest::Client::new(),
         };
         add_template(KIND, get_tag(&Event::NodeUp), o.config.online_tpl.clone());
         add_template(KIND, get_tag(&Event::NodeDown), o.config.offline_tpl.clone());
         add_template(KIND, get_tag(&Event::Custom), o.config.custom_tpl.clone());
+        add_template(KIND, TAG_RECOVERED, o.config.recover_tpl.clone());
 
         o
     }
@@ -115,23 +123,6 @@ impl crate::notifier::Notifier for WeChat {
     }
 
     fn notify(&self, e: &Event, stat: &HostStat) -> Result<()> {
-        render_template(
-            self.kind(),
-            get_tag(e),
-            context!(host => stat, config => self.config, ip_info => stat.ip_info, sys_info => stat.sys_info),
-            true,
-        )
-        .map(|content| match *e {
-            Event::NodeUp | Event::NodeDown => self.send_notify(content).unwrap(),
-            Event::Custom => {
-                info!("render.custom.tpl => {content}");
-                if !content.is_empty() {
-                    self.send_notify(format!("{}\n{}", self.config.title, content))
-                        .unwrap_or_else(|err| {
-                            error!("send_msg err => {err:?}");
-                        });
-                }
-            }
-        })
+        notify_by_tpl(self, self.config, &self.config.title, &self.alerts, e, stat, now_secs())
     }
 }

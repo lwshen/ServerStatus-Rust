@@ -39,3 +39,13 @@ pub fn render_template<'a>(kind: &'a str, tag: &'a str, ctx: Value, trim: bool) 
             })
         })?)
 }
+
+/// 同 [`render_template`]，但渲染失败时返回错误而不是空串，
+/// 调用方可以区分「渲染结果为空」和「没渲染出来」。
+pub fn render_template_strict(kind: &str, tag: &str, ctx: Value) -> Result<String> {
+    let name = format!("{kind}.{tag}");
+    let env = JINJA_ENV
+        .lock()
+        .map_err(|err| anyhow::anyhow!("jinja env lock err => {err:?}"))?;
+    Ok(env.get_template(name.as_str())?.render(ctx)?)
+}

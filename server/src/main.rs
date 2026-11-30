@@ -142,15 +142,15 @@ async fn main() -> Result<(), anyhow::Error> {
     let cfg = G_CONFIG.get().unwrap();
     let notifies: Arc<Mutex<Vec<Box<dyn notifier::Notifier + Send>>>> = Arc::new(Mutex::new(Vec::new()));
     if cfg.tgbot.enabled {
-        let o = Box::new(notifier::tgbot::TGBot::new(&cfg.tgbot));
+        let o = Box::new(notifier::tgbot::TGBot::new(&cfg.tgbot, cfg.alert_for));
         notifies.lock().unwrap().push(o);
     }
     if cfg.wechat.enabled {
-        let o = Box::new(notifier::wechat::WeChat::new(&cfg.wechat));
+        let o = Box::new(notifier::wechat::WeChat::new(&cfg.wechat, cfg.alert_for));
         notifies.lock().unwrap().push(o);
     }
     if cfg.email.enabled {
-        let o = Box::new(notifier::email::Email::new(&cfg.email));
+        let o = Box::new(notifier::email::Email::new(&cfg.email, cfg.alert_for));
         notifies.lock().unwrap().push(o);
     }
     if cfg.log.enabled {

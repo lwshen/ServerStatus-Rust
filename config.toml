@@ -58,8 +58,12 @@ group_gc = 30
 workspace = "/opt/ServerStatus"
 
 # 不开启告警，可忽略后面配置，或者删除不需的通知方式
-# 告警间隔默认为30s
+# 告警检查间隔默认为30s，上下线和自定义告警都按这个间隔检查
 notify_interval = 30
+# 自定义告警(custom_tpl)的条件持续多少秒才触发，默认 0 立即触发
+# 例如 300 表示持续 5 分钟才告警，用来过滤 CPU 瞬时尖峰；中途有一次检查不成立就重新计时
+# 同一条告警只发一次，条件解除后发一条恢复通知(见各通知方式的 recover_tpl)
+alert_for = 0
 # https://core.telegram.org/bots/api
 # https://jinja.palletsprojects.com/en/3.0.x/templates/#if
 [tgbot]
@@ -74,6 +78,7 @@ title = "❗<b>Server Status</b>"
 online_tpl =  "{{config.title}} \n😆 {{host.location}} {{host.name}} 主机恢复上线啦"
 offline_tpl = "{{config.title}} \n😱 {{host.location}} {{host.name}} 主机已经掉线啦"
 # custom 模板置空则停用自定义告警，只保留上下线通知
+# 渲染结果的每一行是一条告警，各自去重和恢复，所以一条告警写在一行里
 custom_tpl = """
 {% if host.memory_used / host.memory_total > 0.5  %}
 <pre>😲 {{host.name}} 主机内存使用率超50%, 当前{{ (100 * host.memory_used / host.memory_total) | round }}%  </pre>
@@ -83,6 +88,8 @@ custom_tpl = """
 <pre>😲 {{host.name}} 主机硬盘使用率超50%, 当前{{ (100 * host.hdd_used / host.hdd_total) | round }}% </pre>
 {% endif %}
 """
+# 自定义告警恢复通知，{{alert}} 为触发时发出的告警内容；不写用默认文案，置空则不发恢复通知
+recover_tpl = "😌 {{host.location}} {{host.name}} 告警已恢复\n{{alert}}"
 ###################### tgbot end ##########################
 
 ## 可选 单纯记录 event 到日志文件，调试自定义告警使用
@@ -111,6 +118,7 @@ custom_tpl = """
 😲 {{host.name}} 主机硬盘使用率超80%
 {% endif %}
 """
+recover_tpl = "😌 {{host.location}} 的 {{host.name}} 主机告警已恢复\n{{alert}}"
 ###################### wechat end ##########################
 
 ## 可选 邮件通知
@@ -133,6 +141,7 @@ custom_tpl = """
 <pre>😲 {{host.name}} 主机硬盘使用率超80%, 当前{{ (100 * host.hdd_used / host.hdd_total) | round }}% </pre>
 {% endif %}
 """
+recover_tpl = "😌 {{host.location}} 的 {{host.name}} 主机告警已恢复\n{{alert}}"
 
 ###################### email end ##########################
 
