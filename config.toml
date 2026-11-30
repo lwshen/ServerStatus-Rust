@@ -78,7 +78,7 @@ title = "❗<b>Server Status</b>"
 online_tpl =  "{{config.title}} \n😆 {{host.location}} {{host.name}} 主机恢复上线啦"
 offline_tpl = "{{config.title}} \n😱 {{host.location}} {{host.name}} 主机已经掉线啦"
 # custom 模板置空则停用自定义告警，只保留上下线通知
-# 渲染结果的每一行是一条告警，各自去重和恢复，所以一条告警写在一行里
+# 模板里的每一行是一条告警，各自去重和恢复，所以一条告警写在一行里
 custom_tpl = """
 {% if host.memory_used / host.memory_total > 0.5  %}
 <pre>😲 {{host.name}} 主机内存使用率超50%, 当前{{ (100 * host.memory_used / host.memory_total) | round }}%  </pre>

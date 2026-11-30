@@ -10,7 +10,7 @@ use tokio::time::Duration;
 
 use crate::jinja::add_template;
 use crate::notifier::alert::AlertTracker;
-use crate::notifier::tpl::{default_recover_tpl, notify_by_tpl, TAG_RECOVERED};
+use crate::notifier::tpl::{add_custom_template, default_recover_tpl, notify_by_tpl, TAG_RECOVERED};
 use crate::notifier::{get_tag, now_secs, Event, HostStat, NOTIFIER_HANDLE};
 
 // https://qydev.weixin.qq.com/wiki/index.php?title=%E4%B8%BB%E5%8A%A8%E8%B0%83%E7%94%A8
@@ -48,7 +48,7 @@ impl WeChat {
         };
         add_template(KIND, get_tag(&Event::NodeUp), o.config.online_tpl.clone());
         add_template(KIND, get_tag(&Event::NodeDown), o.config.offline_tpl.clone());
-        add_template(KIND, get_tag(&Event::Custom), o.config.custom_tpl.clone());
+        add_custom_template(KIND, &o.config.custom_tpl);
         add_template(KIND, TAG_RECOVERED, o.config.recover_tpl.clone());
 
         o

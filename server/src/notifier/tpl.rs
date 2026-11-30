@@ -5,11 +5,16 @@ use anyhow::Result;
 use log::info;
 use minijinja::context;
 use serde::Serialize;
+use std::fmt::Write as _;
 use std::sync::Mutex;
 
-use crate::jinja::{render_template, render_template_strict};
-use crate::notifier::alert::{alerts_from_lines, AlertTracker};
+use crate::jinja::{render_template, render_template_strict, JINJA_ENV};
+use crate::notifier::alert::{alert_key, alerts_from_lines, Alert, AlertTracker};
 use crate::notifier::{get_tag, Event, HostStat, Notifier};
+
+/// 行号标记：`MARK_START` + 行号 + `MARK_END`。
+const MARK_START: char = '\u{1}';
+const MARK_END: char = '\u{2}';
 
 /// 自定义告警恢复时用的模板 tag，也是 webhook 脚本里的 event 名。
 pub const TAG_RECOVERED: &str = "CustomRecovered";
@@ -17,6 +22,141 @@ pub const TAG_RECOVERED: &str = "CustomRecovered";
 /// 配置里没写 `recover_tpl` 时的恢复通知，`{{alert}}` 为触发时发出的告警内容。
 pub fn default_recover_tpl() -> String {
     "😌 {{host.location}} {{host.name}} 告警已恢复\n{{alert}}".to_string()
+}
+
+/// 注册 `kind` 的自定义告警模板。
+///
+/// 告警要有不随其它告警变化的身份，渲染结果的文本做不到（只差数字的两行分不清），
+/// 所以给模板每个源码行的行首加上带行号的标记，渲染后按标记把内容对回源码行。
+pub fn add_custom_template(kind: &str, tpl: &str) {
+    let name = format!("{kind}.{}", get_tag(&Event::Custom));
+    let mut env = JINJA_ENV.lock().unwrap();
+    if let Some(marked) = mark_lines(tpl) {
+        if env.add_template_owned(name.clone(), marked).is_ok() {
+            return;
+        }
+    }
+    // 加不了标记就用原模板，告警退回按文本识别；原模板有语法错误和其它模板一样直接报错
+    env.add_template_owned(name, tpl.to_string()).unwrap();
+}
+
+/// 给模板每个源码行的行首加上行号标记；不能保证渲染结果不变时返回 `None`。
+///
+/// 标记只能加在模板的普通文本里：跨行的 `{{ }}`、`{% %}`、`{# #}` 内部不加。
+fn mark_lines(src: &str) -> Option<String> {
+    if src.contains([MARK_START, MARK_END]) {
+        return None;
+    }
+
+    let mut out = String::with_capacity(src.len() + 64);
+    let mut line = 1;
+    let mut at_line_start = true;
+    // 所在定界符的结束符和内容的起始位置，None 为普通文本
+    let mut inside: Option<(&str, usize)> = None;
+    // 定界符里的字符串字面量用的引号
+    let mut quote: Option<char> = None;
+
+    let mut i = 0;
+    while let Some(c) = src[i..].chars().next() {
+        let rest = &src[i..];
+
+        if at_line_start && inside.is_none() {
+            write!(out, "{MARK_START}{line}{MARK_END}").ok()?;
+        }
+        at_line_start = false;
+
+        match inside {
+            None => {
+                let close = match rest.get(..2) {
+                    Some("{{") => Some("}}"),
+                    Some("{%") => Some("%}"),
+                    Some("{#") => Some("#}"),
+                    _ => None,
+                };
+                if let Some(close) = close {
+                    // 空白控制（{%- 之类）会把标记两边的换行一起处理，结果会变
+                    if rest[2..].starts_with(['-', '+']) {
+                        return None;
+                    }
+                    inside = Some((close, i + 2));
+                    out.push_str(&rest[..2]);
+                    i += 2;
+                    continue;
+                }
+            }
+            Some((close, start)) => {
+                if let Some(q) = quote {
+                    if c == '\\' {
+                        // 转义的下一个字符原样带过
+                        let escaped = rest[1..].chars().next().map_or(0, char::len_utf8);
+                        out.push_str(&rest[..1 + escaped]);
+                        i += 1 + escaped;
+                        continue;
+                    }
+                    if c == q {
+                        quote = None;
+                    }
+                } else if close != "#}" && (c == '"' || c == '\'') {
+                    quote = Some(c);
+                } else if rest.starts_with(close) {
+                    let body = &src[start..i];
+                    // raw 块里的定界符不是语法，这里分不清
+                    if body.ends_with(['-', '+']) || (close == "%}" && body.trim_start().starts_with("raw")) {
+                        return None;
+                    }
+                    inside = None;
+                    out.push_str(close);
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+
+        if c == '\n' {
+            line += 1;
+            at_line_start = true;
+        }
+        out.push(c);
+        i += c.len_utf8();
+    }
+
+    // 定界符没闭合
+    if inside.is_some() {
+        return None;
+    }
+    Some(out)
+}
+
+/// 把自定义告警模板的渲染结果拆成告警。
+///
+/// 模板的每个源码行渲染出的内容是一条告警，用「行号 + 去掉数字后的文本」识别：
+/// 行号让只差数字的两行各算各的，文本让同一行换了内容（`if / elif`）算另一条。
+/// 没有标记的内容（没加上标记的模板）一行一条，只按文本识别。
+fn alerts_from_render(content: &str) -> Vec<Alert> {
+    let mut chunks = content.split(MARK_START);
+    let mut alerts = alerts_from_lines(chunks.next().unwrap_or_default());
+
+    for chunk in chunks {
+        let Some((line, text)) = chunk.split_once(MARK_END) else {
+            alerts.extend(alerts_from_lines(chunk));
+            continue;
+        };
+        // 变量的值里带换行时，后面几行没有标记，和所在的源码行算同一条
+        let text = text
+            .lines()
+            .map(str::trim)
+            .filter(|o| !o.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !text.is_empty() {
+            alerts.push(Alert {
+                key: format!("{line}:{}", alert_key(&text)),
+                text,
+            });
+        }
+    }
+
+    alerts
 }
 
 /// 渲染 `e` 对应的模板并发送。
@@ -58,7 +198,7 @@ where
         get_tag(e),
         context!(host => stat, config => config, ip_info => stat.ip_info, sys_info => stat.sys_info),
     )?;
-    let active = alerts_from_lines(&content);
+    let active = alerts_from_render(&content);
     info!("render.custom.tpl => {active:?}");
 
     let change = alerts.lock().unwrap().update(&stat.name, now, active);
@@ -142,7 +282,7 @@ mod tests {
                 get_tag(&Event::NodeDown),
                 "{{config.title}} down {{host.name}}".into(),
             );
-            add_template(kind, get_tag(&Event::Custom), custom_tpl.into());
+            add_custom_template(kind, custom_tpl);
             add_template(kind, TAG_RECOVERED, recover_tpl.into());
             Self {
                 kind,
@@ -251,6 +391,192 @@ mod tests {
         assert_eq!(
             n.take_sent(),
             ["❗Title\n😌 🏠 h1 告警已恢复\n<pre>\n😲 h1 硬盘超80%\n当前 85%\n</pre>"]
+        );
+    }
+
+    const LOAD_TPL: &str = r"
+{% if host.load_1 > 5 %}
+1分钟负载过高, 当前 {{ host.load_1 }}
+{% endif %}
+{% if host.load_5 > 5 %}
+5分钟负载过高, 当前 {{ host.load_5 }}
+{% endif %}
+";
+
+    fn load(load_1: f64, load_5: f64) -> HostStat {
+        HostStat {
+            name: "h1".into(),
+            location: "🏠".into(),
+            load_1,
+            load_5,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn recovery_names_the_right_alert_when_lines_differ_only_in_numbers() {
+        let n = Fake::new("t_same_text", LOAD_TPL, "已恢复: {{alert}}", 0);
+
+        n.notify_at(1000, &Event::Custom, &load(9.5, 8.1));
+        assert_eq!(
+            n.take_sent(),
+            ["❗Title\n1分钟负载过高, 当前 9.5\n5分钟负载过高, 当前 8.1"]
+        );
+
+        // 前面那条先解除
+        n.notify_at(1030, &Event::Custom, &load(1.0, 8.4));
+        assert_eq!(n.take_sent(), ["❗Title\n已恢复: 1分钟负载过高, 当前 9.5"]);
+
+        n.notify_at(1060, &Event::Custom, &load(1.0, 1.0));
+        assert_eq!(n.take_sent(), ["❗Title\n已恢复: 5分钟负载过高, 当前 8.1"]);
+    }
+
+    #[test]
+    fn an_alert_is_not_taken_for_another_one_that_was_already_sent() {
+        let n = Fake::new("t_same_text_hold", LOAD_TPL, "已恢复: {{alert}}", 300);
+
+        n.notify_at(1000, &Event::Custom, &load(9.5, 1.0));
+        n.notify_at(1300, &Event::Custom, &load(9.5, 1.0));
+        assert_eq!(n.take_sent(), ["❗Title\n1分钟负载过高, 当前 9.5"]);
+
+        // 5 分钟负载也超了，随后 1 分钟负载回落
+        n.notify_at(1330, &Event::Custom, &load(9.5, 8.1));
+        n.notify_at(1360, &Event::Custom, &load(1.0, 8.1));
+        assert_eq!(n.take_sent(), ["❗Title\n已恢复: 1分钟负载过高, 当前 9.5"]);
+
+        // 5 分钟负载从 1330 起持续超限，满 300 秒要发出来
+        n.notify_at(1600, &Event::Custom, &load(1.0, 8.1));
+        assert_eq!(n.take_sent(), NO_SEND);
+        n.notify_at(1630, &Event::Custom, &load(1.0, 8.3));
+        assert_eq!(n.take_sent(), ["❗Title\n5分钟负载过高, 当前 8.3"]);
+    }
+
+    #[test]
+    fn different_text_from_the_same_template_line_is_another_alert() {
+        let tpl =
+            "{% if host.cpu > 90 %}CPU 严重 {{ host.cpu }}{% elif host.cpu > 50 %}CPU 偏高 {{ host.cpu }}{% endif %}";
+        let n = Fake::new("t_same_line", tpl, "已恢复: {{alert}}", 0);
+
+        n.notify_at(1000, &Event::Custom, &host(60.0, 10));
+        n.notify_at(1030, &Event::Custom, &host(95.0, 10));
+        assert_eq!(
+            n.take_sent(),
+            [
+                "❗Title\nCPU 偏高 60.0",
+                "❗Title\nCPU 严重 95.0",
+                "❗Title\n已恢复: CPU 偏高 60.0"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_value_with_line_breaks_stays_one_alert() {
+        let tpl = "{% if host.cpu > 90 %}\nCPU 高: {{ host.custom }}\n{% endif %}";
+        let n = Fake::new("t_multi_line_value", tpl, "已恢复: {{alert}}", 0);
+        let stat = |custom: &str| HostStat {
+            custom: custom.into(),
+            ..host(95.0, 10)
+        };
+
+        n.notify_at(1000, &Event::Custom, &stat("第一行\n第二行"));
+        assert_eq!(n.take_sent(), ["❗Title\nCPU 高: 第一行\n第二行"]);
+        n.notify_at(1030, &Event::Custom, &host(20.0, 10));
+        assert_eq!(n.take_sent(), ["❗Title\n已恢复: CPU 高: 第一行\n第二行"]);
+    }
+
+    /// 去掉行号标记。
+    fn unmarked(content: &str) -> String {
+        let mut out = String::new();
+        for (i, chunk) in content.split(MARK_START).enumerate() {
+            out.push_str(if i == 0 {
+                chunk
+            } else {
+                chunk.split_once(MARK_END).unwrap().1
+            });
+        }
+        out
+    }
+
+    fn render(tpl: &str, stat: &HostStat) -> String {
+        let mut env = minijinja::Environment::new();
+        env.add_template("t", tpl).unwrap();
+        env.get_template("t")
+            .unwrap()
+            .render(context!(host => stat, config => CFG))
+            .unwrap()
+    }
+
+    #[test]
+    fn marks_do_not_change_what_the_sample_templates_render() {
+        let cfg: crate::config::Config = toml::from_str(include_str!("../../../config.toml")).unwrap();
+        let stat = HostStat {
+            name: "h1".into(),
+            memory_used: 95,
+            memory_total: 100,
+            hdd_used: 91,
+            hdd_total: 100,
+            ..Default::default()
+        };
+
+        for tpl in [&cfg.tgbot.custom_tpl, &cfg.wechat.custom_tpl, &cfg.email.custom_tpl] {
+            let marked = mark_lines(tpl).expect("sample template can be marked");
+            let rendered = render(&marked, &stat);
+            assert!(rendered.contains(MARK_START));
+            assert_eq!(unmarked(&rendered), render(tpl, &stat));
+        }
+    }
+
+    #[test]
+    fn notifiers_register_their_custom_template_with_marks() {
+        use crate::notifier::{email::Email, tgbot::TGBot, wechat::WeChat};
+
+        let cfg: &'static crate::config::Config =
+            Box::leak(Box::new(toml::from_str(include_str!("../../../config.toml")).unwrap()));
+        let _tgbot = TGBot::new(&cfg.tgbot, 0);
+        let _wechat = WeChat::new(&cfg.wechat, 0);
+        let _email = Email::new(&cfg.email, 0);
+
+        for kind in ["tgbot", "wechat", "email"] {
+            let rendered =
+                render_template_strict(kind, get_tag(&Event::Custom), context!(host => host(95.0, 91))).unwrap();
+            assert!(rendered.contains(MARK_START), "{kind}");
+        }
+    }
+
+    #[test]
+    fn marks_stay_out_of_tags_expressions_and_comments() {
+        let tpl = "{% if host.cpu > 90\n   and host.name %}\nA {{ host.cpu\n | round }} {{ '%}\n}}' }}\n{# 注释\n第二行 #}B\n{% endif %}\n";
+        let marked = mark_lines(tpl).unwrap();
+
+        assert_eq!(
+            marked,
+            "\u{1}1\u{2}{% if host.cpu > 90\n   and host.name %}\n\u{1}3\u{2}A {{ host.cpu\n | round }} {{ '%}\n}}' }}\n\u{1}6\u{2}{# 注释\n第二行 #}B\n\u{1}8\u{2}{% endif %}\n"
+        );
+        let stat = host(95.0, 10);
+        assert_eq!(unmarked(&render(&marked, &stat)), render(tpl, &stat));
+    }
+
+    #[test]
+    fn templates_that_marks_could_change_are_left_alone() {
+        // 空白控制会连同标记两边的换行一起处理，raw 块里的定界符不是语法
+        assert_eq!(mark_lines("{% if host.cpu > 90 -%}\nA\n{%- endif %}"), None);
+        assert_eq!(mark_lines("A {{- host.cpu }}"), None);
+        assert_eq!(mark_lines("{% raw %}{{ x }}{% endraw %}"), None);
+        assert_eq!(mark_lines("A {{ host.cpu"), None);
+        assert_eq!(mark_lines("A \u{1} B"), None);
+    }
+
+    #[test]
+    fn unmarked_template_still_dedups_by_text() {
+        let tpl = "{% if host.cpu > 90 -%}\nCPU 超90%, 当前{{ host.cpu }}%\n{%- endif %}";
+        let n = Fake::new("t_unmarked", tpl, "已恢复: {{alert}}", 0);
+
+        n.notify_at(1000, &Event::Custom, &host(95.0, 10));
+        n.notify_at(1030, &Event::Custom, &host(97.0, 10));
+        n.notify_at(1060, &Event::Custom, &host(20.0, 10));
+        assert_eq!(
+            n.take_sent(),
+            ["❗Title\nCPU 超90%, 当前95.0%", "❗Title\n已恢复: CPU 超90%, 当前95.0%"]
         );
     }
 
